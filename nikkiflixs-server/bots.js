@@ -245,6 +245,23 @@ class BotManager {
     this.botTokens = new Map(); // tableId -> Set(token). The ONLY record of bot-ness; never sent to clients.
   }
 
+  // Scaling: copies register/unregister their config dynamically.
+  registerConfig(cfg) { this.configs.set(cfg.id, cfg); }
+
+  forgetTable(tableId) {
+    this.botTokens.delete(tableId);
+    this.configs.delete(tableId);
+  }
+
+  // Promise's seat (client PROMISE_SEAT=5) for scaled/legacy tables.
+  // The bot seated there IS Promise's chair: it never yields, never
+  // trims, and rebuys in place at zero coins — Promise never leaves.
+  // Ad-hoc test tables carry no promiseSeat and behave as before.
+  promiseSeatFor(tableId) {
+    const cfg = this.configs.get(tableId);
+    return cfg && Number.isInteger(cfg.promiseSeat) ? cfg.promiseSeat : -1;
+  }
+
   configFor(tableId) {
     const cfg = this.configs.get(tableId);
     if (cfg) return cfg;
@@ -309,7 +326,10 @@ class BotManager {
     const removedNames = new Set();
     for (const [token, p] of [...eng.players]) {
       if (p.stack > 0 || !p.sittingOut) continue;
-      if (isPromiseName(p.name)) {
+      if (isPromiseName(p.name)
+          || (bt.has(token) && p.seat === this.promiseSeatFor(tableId))) {
+        // Promise never leaves: name guard, and the seat-5 bot on
+        // scaled tables, both rebuy in place at zero coins.
         p.stack = eng.startingStack;
         p.sittingOut = false;
         continue;
@@ -353,7 +373,9 @@ class BotManager {
     if (!room) return null;
     const eng = room.engine;
     const bt = this.tokensFor(tableId);
-    const botPlayers = [...bt].map(t => eng.players.get(t)).filter(Boolean);
+    const promiseSeat = this.promiseSeatFor(tableId);
+    const botPlayers = [...bt].map(t => eng.players.get(t)).filter(Boolean)
+      .filter(p => p.seat !== promiseSeat); // Promise's chair never yields
     if (!botPlayers.length) return null;
     const inHand = eng.state !== 'waiting';
     const rank = (p) => {
@@ -378,7 +400,10 @@ class BotManager {
     if (!pool.length) return false;
     const name = pool[Math.floor(Math.random() * pool.length)];
     const token = randomUUID(); // UUID, exactly like a human token
-    const seat = eng.addPlayer(token, name, eng.startingStack);
+    // Seat Promise's chair first so every active copy has her seated.
+    const promiseSeat = this.promiseSeatFor(tableId);
+    const wantSeat = promiseSeat >= 0 && eng.seats[promiseSeat] === null ? promiseSeat : undefined;
+    const seat = eng.addPlayer(token, name, eng.startingStack, wantSeat);
     if (seat < 0) return false;
     bt.add(token);
     return true;
@@ -407,6 +432,8 @@ class BotManager {
     const room = this.rooms.getTable(tableId);
     if (!room) return -1;
     const eng = room.engine;
+    // Nobody takes Promise's chair: a tap on seat 5 seats elsewhere.
+    if (wantSeat === this.promiseSeatFor(tableId)) wantSeat = undefined;
     if (Number.isInteger(wantSeat) && wantSeat >= 0 && wantSeat < eng.seats.length) {
       const occupant = eng.seats[wantSeat];
       if (occupant && this.isBot(tableId, occupant)) this.removeBot(tableId, occupant);
@@ -474,7 +501,12 @@ class BotManager {
     const filled = humans + bots;
     const physicalFree = Math.max(0, cfg.maxSeats - filled);
     // A human can join while a seat is free OR a bot can yield one.
-    const joinable = bots > 0 ? Math.max(physicalFree, cfg.displayOpen) : physicalFree;
+    // Promise's seat-5 bot never yields, so it does not count.
+    const promiseSeat = this.promiseSeatFor(tableId);
+    const promiseBot = room && promiseSeat >= 0 && room.engine.seats[promiseSeat]
+      && this.isBot(tableId, room.engine.seats[promiseSeat]) ? 1 : 0;
+    const yieldable = bots - promiseBot;
+    const joinable = yieldable > 0 ? Math.max(physicalFree, cfg.displayOpen) : physicalFree;
     const open = Math.max(0, Math.min(cfg.displayOpen, joinable));
     return {
       id: cfg.id,

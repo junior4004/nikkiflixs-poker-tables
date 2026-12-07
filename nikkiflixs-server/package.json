@@ -8,7 +8,8 @@
   },
   "scripts": {
     "test": "node test/simulate.js",
-    "start": "node server.js"
+    "start": "node server.js",
+    "test:scaling": "node test/scaling.js"
   },
   "keywords": [],
   "author": "",

@@ -25,6 +25,12 @@ class RoomManager {
     return this.tables.get(tableId);
   }
 
+  // Scaling retirement: drop a spawned copy entirely (engine, sockets,
+  // last-seen). Caller guarantees no humans/spectators remain.
+  removeTable(tableId) {
+    return this.tables.delete(tableId);
+  }
+
   listTables() {
     return [...this.tables.entries()].map(([id, room]) => ({
       id,

@@ -11,6 +11,7 @@ const { RoomManager } = require('./roomManager');
 const { BotManager } = require('./bots');
 const { registerAccountRoutes } = require('./accounts');
 const { registerHandLogRoutes } = require('./handlog');
+const { TableScaler, FAMILIES, parseTableRef, validateBuyIn, CLONE_BUY_IN } = require('./scaling');
 
 const PROTOCOL_V = 1;
 const PORT = process.env.PORT || 3000;
@@ -124,38 +125,62 @@ const PACE = {
   humanDisconnectedMs: HUMAN_DISCONNECTED_MS,
   schedulerMs: PACE_SCHEDULER_MS,
 };
+// Scaling caps (configurable; clean errors at capacity, never a crash).
+// LAUNCH defaults (Jerry authorized scaling 2026-12-06): 60 copies total,
+// 15 per family, 500 sockets, base copies materialised — 60 x 7 = 420
+// modelled human seats, sized for the free box. Env overrides:
+// MAX_COPIES_TOTAL / MAX_COPIES_PER_FAMILY / MAX_SOCKETS /
+// SCALING_MATERIALIZE_BASE. Raise only after a load test.
+const MAX_SOCKETS = parseInt(process.env.MAX_SOCKETS || '500', 10);
 
 const app = express();
 app.use(express.json());
 registerAccountRoutes(app);
 registerHandLogRoutes(app);
 
-// ---- table config (data-driven; adding a table = one entry here) ----
-const TABLE_CONFIGS = [
-  { id: 'emerald', name: 'Emerald Room', stakes: '$2/$5', felt: 'green',
-    maxSeats: 8, displayOpen: 1, smallBlind: 2, bigBlind: 5,
-    startingStack: 1000, page: '/emerald-node.html' },
-  { id: 'red', name: 'Red Room', stakes: '$1/$2', felt: 'red',
-    maxSeats: 8, displayOpen: 2, smallBlind: 1, bigBlind: 2,
-    startingStack: 1000, page: '/red-node.html' },
-];
+// ---- table scaling: 24 colour/stakes families, auto-spawn copies ----
+// Families/copies/routing live in scaling.js. Base copies materialise
+// at boot (25 bot games incl. legacy Emerald) unless
+// SCALING_MATERIALIZE_BASE=0, in which case they stay virtual until
+// first spectate/join. Spawned copies are always lazy.
+const rooms = new RoomManager();
+const bots = new BotManager(rooms, []);
+const scaler = new TableScaler(rooms, bots, {
+  maxCopiesPerFamily: process.env.MAX_COPIES_PER_FAMILY,
+  maxCopiesTotal: process.env.MAX_COPIES_TOTAL,
+  retireGraceMs: process.env.SCALING_RETIRE_GRACE_MS,
+  materializeBase: process.env.SCALING_MATERIALIZE_BASE !== '0',
+});
+scaler.ensureBaseCopies();
+// Back-compat export name: the 24 family definitions.
+const TABLE_CONFIGS = FAMILIES;
 
 // ---- health check (Render + uptime monitors) ----
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, v: PROTOCOL_V, tables: rooms.listTables(), pace: PACE, uptime: process.uptime() });
+  res.json({ ok: true, v: PROTOCOL_V, tables: rooms.listTables(), scaling: scaler.meta(), pace: PACE, uptime: process.uptime() });
 });
 
-// ---- lobby data: live table status.
-// Public-safe shape: names and counts only. Bot/human split is NEVER exposed.
+// ---- lobby data: the 24-table shown window (one copy per family).
+// Plain array for back-compat; item fields keep the legacy shape
+// (id/name/stakes/felt/maxSeats/filled/displayOpen/page/players) plus
+// family/colour/stakesLabel/blinds/buy-in/openSeats/shown. Bot/human
+// split is NEVER exposed. Window/capacity metadata lives on the
+// separate /api/scaling endpoint so array consumers never break.
+// Public lobby data is read cross-origin by the poker room page on
+// nikkiflixs.com. Keep CORS scoped to these read-only endpoints; account
+// and gameplay routes keep their existing behaviour.
+app.use(['/api/tables', '/api/scaling'], (req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Accept, Content-Type');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  return next();
+});
 app.get('/api/tables', (req, res) => {
-  res.json(TABLE_CONFIGS.map(cfg => {
-    const s = bots.summary(cfg.id);
-    return {
-      id: s.id, name: s.name, stakes: s.stakes, felt: s.felt,
-      maxSeats: s.maxSeats, filled: s.filled, displayOpen: s.displayOpen,
-      page: s.page, players: s.players,
-    };
-  }));
+  res.json(scaler.listing());
+});
+app.get('/api/scaling', (req, res) => {
+  res.json({ ...scaler.meta(), maxSockets: MAX_SOCKETS });
 });
 
 // ---- static test client ----
@@ -163,18 +188,6 @@ app.use(express.static(path.join(__dirname, 'public'), { etag: false, maxAge: 0 
 
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
-
-const rooms = new RoomManager();
-for (const cfg of TABLE_CONFIGS) {
-  rooms.createTable(cfg.id, {
-    smallBlind: cfg.smallBlind,
-    bigBlind: cfg.bigBlind,
-    maxPlayers: cfg.maxSeats,
-    startingStack: cfg.startingStack,
-  });
-}
-// House bots: fill tables so they always look alive; yield seats to humans.
-const bots = new BotManager(rooms, TABLE_CONFIGS);
 
 // ---- Spectators: watch a table's game without taking a seat ----
 const spectators = new Map(); // tableId -> Set(socketId)
@@ -215,17 +228,27 @@ function armHumanTimer(tableId, token, delayMs = 0) {
   }, ms));
 }
 
+// Personalized state plus actual-copy identity (additive fields;
+// old clients ignore them, new clients learn which copy they are on).
+function statePayload(tableId, forToken) {
+  const room = rooms.getTable(tableId);
+  if (!room) return null;
+  const st = room.engine.getState(forToken);
+  if (room.scaling) Object.assign(st, scaler.describe(room.scaling));
+  return st;
+}
+
 // broadcast a full personalized state to every attached socket at a table
 function broadcastState(tableId) {
   const room = rooms.getTable(tableId);
   if (!room) return;
   rooms.eachSocket(room, (token, socketId) => {
-    io.to(socketId).emit('room', room.engine.getState(token));
+    io.to(socketId).emit('room', statePayload(tableId, token));
   });
   // spectators watch the same game without taking a seat
   const specs = spectators.get(tableId);
   if (specs) {
-    const st = room.engine.getState(null);
+    const st = statePayload(tableId, null);
     for (const socketId of specs) io.to(socketId).emit('room', st);
   }
 }
@@ -343,97 +366,142 @@ function syncTable(tableId) {
 }
 
 io.on('connection', (socket) => {
-  let tableId = null;
+  let tableId = null; // ACTUAL copy id this socket is on (never a family/colour)
   let token = null;
 
-  // Watch a table's live game without taking a seat. The game is already
-  // going when the page opens; the player taps a chair to join it.
-  socket.on('spectate', (msg = {}) => {
-    if (msg.v !== PROTOCOL_V) {
-      socket.emit('error', { code: 'stale-client', msg: 'Please refresh — poker client out of date.' });
-      return;
-    }
-    const room = rooms.getTable(msg.table);
-    if (!room) {
-      socket.emit('error', { code: 'no-table', msg: 'Unknown table.' });
-      return;
-    }
+  // Socket cap: clean refusal instead of resource exhaustion.
+  if (MAX_SOCKETS > 0 && io.engine.clientsCount > MAX_SOCKETS) {
+    socket.emit('error', { code: 'server-full', msg: 'Server is full right now. Try again in a moment.' });
+    socket.disconnect(true);
+    return;
+  }
+
+  const stale = (msg) => {
+    if (msg.v === PROTOCOL_V) return false;
+    socket.emit('error', { code: 'stale-client', msg: 'Please refresh — poker client out of date.' });
+    return true;
+  };
+  // Move this socket's room membership to an actual copy.
+  const enterCopy = (meta) => {
+    if (tableId && tableId !== meta.id) socket.leave(tableId);
     removeSpectator(socket.id);
-    tableId = msg.table;
-    addSpectator(tableId, socket.id);
+    tableId = meta.id;
     socket.join(tableId);
-    socket.emit('room', room.engine.getState(null));
+  };
+
+  // Watch a table's live game without taking a seat. Accepts colour,
+  // family, or copy id; replies 'spectating' naming the actual copy,
+  // then the room state. A seated token spectating its own family is
+  // routed to its actual copy.
+  socket.on('spectate', (msg = {}) => {
+    if (stale(msg)) return;
+    let meta = null;
+    const seated = msg.token ? scaler.findToken(msg.token) : null;
+    const parsed = parseTableRef(msg.table);
+    if (seated && !seated.isBot && parsed && seated.meta.family.id === parsed.family.id) {
+      meta = seated.meta;
+    } else {
+      const r = scaler.resolveForSpectate(msg.table);
+      if (r.error) { socket.emit('error', r.error); return; }
+      meta = r.meta;
+    }
+    enterCopy(meta);
+    token = null; // watching only; actions require a join
+    addSpectator(tableId, socket.id);
+    socket.emit('spectating', { ...scaler.describe(meta), requestedTable: msg.table || null });
+    socket.emit('room', statePayload(tableId, null));
+    syncTable(tableId); // reconcile bots / kick off a hand if idle
   });
 
-  // Reconnect with the same token: same seat, same hand if still live.
+  // Reconnect with the same token: the token finds the player's ACTUAL
+  // copy even if the client sends a colour or family. Same seat, same
+  // hand if still live. Bot tokens can never resume.
   socket.on('resume', (msg = {}) => {
-    if (msg.v !== PROTOCOL_V) {
-      socket.emit('error', { code: 'stale-client', msg: 'Please refresh — poker client out of date.' });
+    if (stale(msg)) return;
+    const seated = msg.token ? scaler.findToken(msg.token) : null;
+    if (!seated || seated.isBot) {
+      socket.emit('resumeFailed', { code: 'resume-failed' });
       return;
     }
-    const room = rooms.getTable(msg.table);
-    const p = room && msg.token && room.engine.players.get(msg.token);
-    if (!p) {
-      socket.emit('resumeFailed', {});
-      return;
-    }
-    removeSpectator(socket.id);
-    tableId = msg.table;
+    const meta = seated.meta;
+    enterCopy(meta);
     token = msg.token;
     rooms.attach(tableId, token, socket.id);
-    socket.join(tableId);
-    const rp = room.engine.players.get(token);
-    socket.emit('joined', { token, table: tableId, resumed: true, seat: rp ? rp.seat : -1 });
-    socket.emit('room', room.engine.getState(token));
+    socket.emit('joined', {
+      token, ...scaler.describe(meta), resumed: true,
+      seat: seated.player.seat, requestedTable: msg.table || null,
+    });
+    socket.emit('room', statePayload(tableId, token));
     broadcastState(tableId);
   });
 
   socket.on('join', (msg = {}) => {
     // msg: { table, token, v, name, buyIn, seat, avatarKey }
-    if (msg.v !== PROTOCOL_V) {
-      socket.emit('error', { code: 'stale-client', msg: 'Please refresh — poker client out of date.' });
+    // table may be a colour ('blue'), family ('blue-mid'), copy id
+    // ('blue-mid-001'), or legacy 'red'/'emerald'. The 'joined' reply
+    // always names the ACTUAL copy seated.
+    if (stale(msg)) return;
+    const avatarKey = (typeof msg.avatarKey === 'string' && /^avatar-\d{1,2}$/.test(msg.avatarKey)) ? msg.avatarKey : '';
+    const parsed = parseTableRef(msg.table);
+    let joinToken = msg.token || null;
+    let seated = joinToken ? scaler.findToken(joinToken) : null;
+    if (seated && seated.isBot) { seated = null; joinToken = null; } // never seat as a bot
+
+    // Already seated in the requested family (or no parseable table):
+    // resume the actual copy; never create a second seat in a family.
+    if (seated && (!parsed || seated.meta.family.id === parsed.family.id)) {
+      const meta = seated.meta;
+      if (avatarKey) seated.player.avatarKey = avatarKey;
+      enterCopy(meta);
+      token = joinToken;
+      rooms.attach(tableId, token, socket.id);
+      socket.emit('joined', {
+        token, ...scaler.describe(meta), resumed: true,
+        seat: seated.player.seat, requestedTable: msg.table || null,
+      });
+      socket.emit('room', statePayload(tableId, token));
+      broadcastState(tableId);
+      syncTable(tableId);
       return;
     }
-    const room = rooms.getTable(msg.table);
-    if (!room) {
+    if (!parsed) {
       socket.emit('error', { code: 'no-table', msg: 'Unknown table.' });
       return;
     }
-    removeSpectator(socket.id);
-    tableId = msg.table;
-    token = msg.token || rooms.newToken();
+    // Buy-in validated per family BEFORE any table switch, so a bad
+    // buy-in never costs the player their current seat.
+    const buy = validateBuyIn(parsed.family, msg.buyIn);
+    if (!buy.ok) { socket.emit('error', buy); return; }
+    const r = scaler.resolveForJoin(msg.table);
+    if (r.error) { socket.emit('error', r.error); return; }
+    const meta = r.meta;
 
-    const avatarKey = (typeof msg.avatarKey === 'string' && /^avatar-\d{1,2}$/.test(msg.avatarKey)) ? msg.avatarKey : '';
-    const isNew = !room.engine.players.has(token);
-    let joinedSeat = -1;
-    if (isNew) {
-      // Seat the human; if the table is physically full of bots, one bot
-      // yields its seat first (everyone inside sees one leave, one arrive).
-      // Genuinely full of humans -> clean table-full error.
-      // A tapped chair (msg.seat) is honored when a bot holds it.
-      // The seat seatHuman returns is AUTHORITATIVE — it is what 'joined'
-      // reports back, never a second lookup that could disagree.
-      joinedSeat = bots.seatHuman(tableId, token, msg.name || 'Player', msg.buyIn, msg.seat, avatarKey);
-      if (joinedSeat < 0) {
-        socket.emit('error', { code: 'table-full', msg: 'Table is full. Try another table.' });
-        tableId = null; token = null;
-        return;
-      }
-    } else {
-      const jp0 = room.engine.players.get(token);
-      joinedSeat = jp0 ? jp0.seat : -1;
-      // A returning player may have picked a new avatar since first join.
-      if (avatarKey && jp0) jp0.avatarKey = avatarKey;
+    // Switching families: leave the old copy cleanly (one seat total).
+    if (seated) {
+      const oldId = seated.meta.id;
+      seated.meta.room.engine.removePlayer(joinToken);
+      rooms.detachBySocket(socket.id);
+      if (tableId === oldId) socket.leave(oldId);
+      syncTable(oldId);
     }
+    if (!joinToken) joinToken = rooms.newToken();
+    // Seat the human; a bot yields if needed (never Promise's seat 5).
+    // Mid-hand joiners sit out until the next deal (SIT IN waits out
+    // the current hand) — engine.addPlayer enforces that.
+    const joinedSeat = bots.seatHuman(meta.id, joinToken, msg.name || 'Player', buy.amount, msg.seat, avatarKey);
+    if (joinedSeat < 0) {
+      socket.emit('error', { code: 'table-full', msg: 'Table is full. Try another table.' });
+      return;
+    }
+    enterCopy(meta);
+    token = joinToken;
     rooms.attach(tableId, token, socket.id);
-    socket.join(tableId);
-    const jp = room.engine.players.get(token);
-    socket.emit('joined', { token, table: tableId, seat: joinedSeat });
-    // send this player their personalized state immediately
-    socket.emit('room', room.engine.getState(token));
-    // let everyone else know the lineup changed
+    socket.emit('joined', {
+      token, ...scaler.describe(meta), seat: joinedSeat,
+      buyIn: buy.amount, requestedTable: msg.table || null,
+    });
+    socket.emit('room', statePayload(tableId, token));
     broadcastState(tableId);
-    // maybe start a hand
     syncTable(tableId);
   });
 
@@ -446,7 +514,7 @@ io.on('connection', (socket) => {
       return;
     }
     if (p.stack > 0) return;
-    p.stack = r.engine.startingStack;
+    p.stack = Math.min(r.engine.startingStack, CLONE_BUY_IN);
     p.sittingOut = r.engine.state !== 'waiting';
     syncTable(tableId);
   });
@@ -528,36 +596,48 @@ io.on('connection', (socket) => {
   });
 });
 
-// sweep disconnected players every 30s
-setInterval(() => rooms.sweep(), 30000);
+// sweep disconnected players every 30s; retire idle spawned copies
+setInterval(() => {
+  rooms.sweep();
+  const retired = scaler.retireIdle(Date.now(), (id) => {
+    const set = spectators.get(id);
+    return set ? set.size : 0;
+  });
+  for (const id of retired) {
+    spectators.delete(id);
+    resultHoldUntil.delete(id);
+    nextBotAt.delete(id);
+    botPauseUntil.delete(id);
+    streetHadBet.delete(id);
+    const t = startTimers.get(id);
+    if (t) { clearTimeout(t); startTimers.delete(id); }
+  }
+}, 30000);
 
-// seat bots at boot so tables look alive from the first paint.
-for (const cfg of TABLE_CONFIGS) bots.reconcile(cfg.id);
 // Bot scheduler: wakes every PACE_SCHEDULER_MS and acts on each
-// table whose per-table think/pause time has come due
+// materialised copy whose per-table think/pause time has come due
 // (one bot action per table per due time, sampled think between
 // actions — tables no longer march in lockstep on one global tick).
-// Also kicks off hands on bot-only tables, through the result-hold
+// Also kicks off hands on bot-only copies, through the result-hold
 // gate. Virtual copies cost nothing. A table whose turn belongs to a
 // human is left alone (tickTable returns false; human timer unchanged)
 // and rechecked next wake, so a bot acts promptly once its turn comes
 // and its think time has elapsed.
 setInterval(() => {
   const now = Date.now();
-  for (const cfg of TABLE_CONFIGS) {
-    const room = rooms.getTable(cfg.id);
-    if (!room) continue;
+  for (const meta of [...scaler.copies.values()]) {
+    const room = meta.room;
     if (room.engine.state === 'waiting') {
       // Kick off a hand on an idle bot-only copy — through the same
       // result-hold gate as syncTable. (This branch used to call
       // startHand() directly, dealing the next hand one tick after the
       // result and bypassing the result hold entirely.)
-      if (room.engine.canStartHand()) maybeStartHand(cfg.id);
+      if (room.engine.canStartHand()) maybeStartHand(meta.id);
       continue;
     }
-    if (now < (nextBotAt.get(cfg.id) || 0)) continue;
-    if (now < (botPauseUntil.get(cfg.id) || 0)) continue;
-    if (bots.tickTable(cfg.id)) syncTable(cfg.id); // turn event sets next think
+    if (now < (nextBotAt.get(meta.id) || 0)) continue;
+    if (now < (botPauseUntil.get(meta.id) || 0)) continue;
+    if (bots.tickTable(meta.id)) syncTable(meta.id); // turn event sets next think
   }
 }, PACE_SCHEDULER_MS);
 
@@ -574,4 +654,4 @@ server.listen(PORT, () => {
   console.log('Tables:', rooms.listTables().map(t => t.id).join(', '));
 });
 
-module.exports = { app, io, rooms, syncTable, broadcastState, PROTOCOL_V, bots, TABLE_CONFIGS, BOT_TICK_MS, RESULT_HOLD_MS, RESULT_HOLD_UNCONTESTED_MS, RESULT_HOLD_SHOWDOWN_MS, HUMAN_TURN_MS, HUMAN_WARNING_MS, PACE, sampleBotThinkMs, dealPauseMs, dwellForAction, maybeStartHand };
+module.exports = { app, io, server, rooms, syncTable, broadcastState, PROTOCOL_V, bots, scaler, TABLE_CONFIGS, FAMILIES, BOT_TICK_MS, RESULT_HOLD_MS, RESULT_HOLD_UNCONTESTED_MS, RESULT_HOLD_SHOWDOWN_MS, HUMAN_TURN_MS, HUMAN_WARNING_MS, PACE, sampleBotThinkMs, dealPauseMs, dwellForAction, maybeStartHand };

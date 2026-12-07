@@ -165,15 +165,15 @@ async function main() {
   check('hole cards dealt (p2)', !!(p2.hole && p2.hole.length === 2), p2.hole?.join(' '));
   if (!(p1.hole?.length === 2) || !(p2.hole?.length === 2)) {
     // diagnostic dump for the flaky no-cards case
-    const eng = rooms.getTable('emerald').engine;
+    const eng = rooms.getTable('emerald-legacy-001').engine;
     console.log('DIAG state=' + eng.state + ' hand=' + eng.handNumber + ' players=' + eng.players.size
       + ' acting=' + (eng.actingToken || 'none') + ' toAct=[' + eng.toAct.map(t => {
-        const p = eng.players.get(t); return p ? p.name + (bots.isBot('emerald', t) ? '(b)' : '(h)') : '?';
+        const p = eng.players.get(t); return p ? p.name + (bots.isBot('emerald-legacy-001', t) ? '(b)' : '(h)') : '?';
       }).join(',') + ']');
     for (const p of eng.players.values()) {
       console.log('DIAG  ', p.name, 'stack=' + p.stack, 'sittingOut=' + p.sittingOut,
-        'folded=' + p.folded, 'hole=' + p.hole.length, 'isBot=' + bots.isBot('emerald', p.token),
-        'hasSock=' + rooms.getTable('emerald').sockets.has(p.token));
+        'folded=' + p.folded, 'hole=' + p.hole.length, 'isBot=' + bots.isBot('emerald-legacy-001', p.token),
+        'hasSock=' + rooms.getTable('emerald-legacy-001').sockets.has(p.token));
     }
   }
   check('hole cards differ', p1.hole?.join() !== p2.hole?.join());
@@ -184,7 +184,7 @@ async function main() {
   check('opponent cards hidden from p1', bobSeat && (bobSeat.hole === null), 'bob.hole=' + JSON.stringify(bobSeat?.hole));
 
   // total chips before hand
-  const chipsBefore = [...rooms.getTable('emerald').engine.players.values()]
+  const chipsBefore = [...rooms.getTable('emerald-legacy-001').engine.players.values()]
     .reduce((a, p) => a + p.stack + p.betHand, 0);
 
   // Play the hand: simple strategy — acting player calls/checks; if they can raise, raise once per street.
@@ -239,7 +239,7 @@ async function main() {
     check('pot > 0 paid out', potPaid > 0, 'paid=' + potPaid);
 
     // chips conserved
-    const eng = rooms.getTable('emerald').engine;
+    const eng = rooms.getTable('emerald-legacy-001').engine;
     const chipsAfter = [...eng.players.values()].reduce((a, p) => a + p.stack, 0);
     check('chips conserved', chipsAfter === chipsBefore, `before=${chipsBefore} after=${chipsAfter}`);
   }
