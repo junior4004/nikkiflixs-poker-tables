@@ -441,9 +441,16 @@ class PokerEngine {
   getState(forToken) {
     const me = this.players.get(forToken);
     const seats = this.seats.map((tok, i) => {
-      if (!tok) return { seat: i, empty: true };
+      if (!tok) return { seat: i, empty: true, hasCards: false, inHand: false };
       const pl = this.players.get(tok);
       const isMe = tok === forToken;
+      // Additive pace/paint fields (old clients ignore them). Lets clients
+      // paint card backs ONLY on players actually dealt in: sitting-out
+      // and mid-hand joiners have no cards, folded players are out.
+      // hasCards = dealt 2 cards this hand; inHand = dealt in and not
+      // folded. Both false while waiting (hole still holds last hand's
+      // cards until the next deal resets it).
+      const hasCards = this.state !== 'waiting' && pl.hole.length === 2 && !pl.sittingOut;
       return {
         seat: i,
         name: pl.name,
@@ -453,6 +460,8 @@ class PokerEngine {
         folded: pl.folded,
         allIn: pl.allIn,
         sittingOut: pl.sittingOut,
+        hasCards,
+        inHand: hasCards && !pl.folded,
         dealer: i === this.dealerIndex,
         acting: tok === this.actingToken,
         // hole cards only for the requesting player
