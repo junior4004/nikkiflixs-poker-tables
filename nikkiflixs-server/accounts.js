@@ -362,4 +362,4 @@ function registerAccountRoutes(app) {
   });
 }
 
-module.exports = { registerAccountRoutes, _store: () => store };
+module.exports = { registerAccountRoutes, _store: () => store, userForToken, findUser, saveStore, ensureReady };
