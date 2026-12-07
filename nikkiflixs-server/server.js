@@ -10,6 +10,7 @@ const { Server } = require('socket.io');
 const { RoomManager } = require('./roomManager');
 const { BotManager } = require('./bots');
 const { registerAccountRoutes } = require('./accounts');
+const { registerFriendRoutes } = require('./friends');
 const { registerHandLogRoutes } = require('./handlog');
 const { TableScaler, FAMILIES, parseTableRef, validateBuyIn, CLONE_BUY_IN } = require('./scaling');
 
@@ -152,6 +153,20 @@ const scaler = new TableScaler(rooms, bots, {
   materializeBase: process.env.SCALING_MATERIALIZE_BASE !== '0',
 });
 scaler.ensureBaseCopies();
+// Friends + private chat rooms (server-side only, Jerry 2026-12-07).
+// Presence = seated with a live socket; lobby/spectators read offline.
+registerFriendRoutes(app, {
+  getPresence: () => {
+    const map = new Map();
+    for (const [tableId, room] of rooms.tables) {
+      rooms.eachSocket(room, (token) => {
+        const p = room.engine.players.get(token);
+        if (p && p.name) map.set(String(p.name).toLowerCase(), { online: true, tableId });
+      });
+    }
+    return map;
+  },
+});
 // Back-compat export name: the 24 family definitions.
 const TABLE_CONFIGS = FAMILIES;
 
