@@ -11,6 +11,7 @@ const { RoomManager } = require('./roomManager');
 const { BotManager } = require('./bots');
 const { registerAccountRoutes } = require('./accounts');
 const { registerFriendRoutes } = require('./friends');
+const { registerSocialRoutes, recordHandResult, participantsFromEngine } = require('./social');
 const { registerHandLogRoutes } = require('./handlog');
 const { TableScaler, FAMILIES, parseTableRef, validateBuyIn, CLONE_BUY_IN } = require('./scaling');
 
@@ -155,8 +156,7 @@ const scaler = new TableScaler(rooms, bots, {
 scaler.ensureBaseCopies();
 // Friends + private chat rooms (server-side only, Jerry 2026-12-07).
 // Presence = seated with a live socket; lobby/spectators read offline.
-registerFriendRoutes(app, {
-  getPresence: () => {
+function tablePresence() {
     const map = new Map();
     for (const [tableId, room] of rooms.tables) {
       rooms.eachSocket(room, (token) => {
@@ -165,7 +165,11 @@ registerFriendRoutes(app, {
       });
     }
     return map;
-  },
+}
+registerFriendRoutes(app, { getPresence: tablePresence });
+const socialDeps = registerSocialRoutes(app, {
+  getPresence: tablePresence,
+  broadcast: (ev) => { if (ev.tableId) io.to(ev.tableId).emit(ev.type, ev); },
 });
 // Back-compat export name: the 24 family definitions.
 const TABLE_CONFIGS = FAMILIES;
@@ -324,6 +328,10 @@ function syncTable(tableId) {
       if (ev.action === 'call' || ev.action === 'raise') streetHadBet.set(tableId, true);
     }
     if (ev.type === 'handEnd') {
+      if (room.sockets.size > 0) {
+        try { recordHandResult(socialDeps, tableId, ev, participantsFromEngine(room.engine)); }
+        catch (e) { console.error('social: recordHand failed:', e.message); }
+      }
       const noBetsDelta = streetHadBet.get(tableId) ? 0 : COLLECT_NO_BETS_DELTA_MS;
       const isShowdown = Array.isArray(ev.showdown) && ev.showdown.length > 0;
       const holdMs = isShowdown

@@ -117,6 +117,8 @@ class PokerEngine {
       p.hole = [];
       p.betStreet = 0;
       p.betHand = 0;
+      p.vpip = false;
+      p.pfr = false;
       p.folded = false;
       p.allIn = p.stack <= 0;
       p.sittingOut = p.stack <= 0;
@@ -226,6 +228,7 @@ class PokerEngine {
       const a = Math.min(toCall, p.stack);
       p.stack -= a; p.betStreet += a; p.betHand += a; this.potTotal += a;
       if (p.stack === 0) p.allIn = true;
+      if (this.state === 'preflop') p.vpip = true;
       this.emit('action', { token, action: 'call', amount: a });
     } else if (action === 'raise') {
       const minTo = this.minRaiseTo(token);
@@ -233,6 +236,7 @@ class PokerEngine {
       const target = Math.max(0, amount | 0);
       if (target < minTo && target < maxTo) return { ok: false, error: 'raise-too-small', min: minTo };
       const clamped = Math.min(target, maxTo);
+      if (this.state === 'preflop') { p.vpip = true; p.pfr = true; }
       const add = clamped - p.betStreet;
       const raiseSize = clamped - this.currentBet;
       p.stack -= add; p.betStreet = clamped; p.betHand += add; this.potTotal += add;
