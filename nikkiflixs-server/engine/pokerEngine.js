@@ -27,6 +27,11 @@ class PokerEngine {
     this.pots = []; // [{ amount, eligible: [tokens] }] built at showdown
     this.potTotal = 0;
 
+    this.sbSeat = -1; this.bbSeat = -1; // blind button seats this hand
+    this.lastAggressor = null; // token of last bettor/raiser (BB preflop)
+    this.reveal = null;        // showdown show/muck phase (see showdown())
+    this.pendingShow = null;   // uncontested winner's optional SHOW window
+    this.runout = false;       // all-in: board runs out one street at a time
     this.currentBet = 0; // highest bet this street
     this.lastRaiseSize = 0;
     this.toAct = []; // tokens in order
@@ -59,6 +64,7 @@ class PokerEngine {
       betHand: 0,      // total bet this hand
       folded: false,
       allIn: false,
+      lastAction: null, // {action, amount} this street, for the nameplate
       // Mid-hand joiners sit out until the next deal (standard poker room
       // behavior) — a player with no cards must never reach a showdown.
       sittingOut: stack <= 0 || this.state !== 'waiting',
@@ -78,6 +84,14 @@ class PokerEngine {
     }
     this.seats[p.seat] = null;
     this.players.delete(token);
+    if (this.reveal && this.reveal.order.includes(token)
+        && !(token in this.reveal.decisions)) {
+      // Leaver mid-reveal: first shower must show, later seats muck unseen.
+      this.reveal.decisions[token] =
+        this.reveal.order.indexOf(token) === 0 ? 'show' : 'muck';
+      this.advanceReveal();
+    }
+    if (this.pendingShow && this.pendingShow.token === token) this.pendingShow = null;
     this.emit('playerLeave', { token });
     if (this.state !== 'waiting') this.checkStreetEnd();
   }
@@ -100,7 +114,10 @@ class PokerEngine {
 
   // ---------- hand lifecycle ----------
   canStartHand() {
-    return this.state === 'waiting' && this.activePlayers().filter(p => p.stack > 0).length >= this.minPlayers;
+    if (this.pendingShow && Date.now() >= this.pendingShow.deadline) this.pendingShow = null;
+    if (this.pendingShow) return false; // SHOW window runs its full 5s
+    return this.state === 'waiting' && !this.reveal
+      && this.activePlayers().filter(p => p.stack > 0).length >= this.minPlayers;
   }
 
   startHand() {
@@ -110,6 +127,8 @@ class PokerEngine {
     this.pots = [];
     this.potTotal = 0;
     this.lastResult = null;
+    this.reveal = null; this.pendingShow = null; this.runout = false;
+    this.sbSeat = -1; this.bbSeat = -1; this.lastAggressor = null;
 
     // reset per-hand player state; funded players (including anyone who
     // joined mid-hand last round) are back in
@@ -120,6 +139,7 @@ class PokerEngine {
       p.vpip = false;
       p.pfr = false;
       p.folded = false;
+      p.lastAction = null;
       p.allIn = p.stack <= 0;
       p.sittingOut = p.stack <= 0;
     }
@@ -154,6 +174,9 @@ class PokerEngine {
     const bbToken = headsUp ? order[0] : order[1];
     this.postBlind(sbToken, this.smallBlind);
     this.postBlind(bbToken, this.bigBlind);
+    this.sbSeat = this.players.get(sbToken).seat;
+    this.bbSeat = this.players.get(bbToken).seat;
+    this.lastAggressor = bbToken; // BB is the aggressor until someone raises
     this.currentBet = this.bigBlind;
     this.lastRaiseSize = this.bigBlind;
 
@@ -221,14 +244,17 @@ class PokerEngine {
 
     if (action === 'fold') {
       p.folded = true;
+      p.lastAction = { action: 'fold', amount: 0 };
       this.emit('action', { token, action: 'fold' });
     } else if (action === 'check') {
+      p.lastAction = { action: 'check', amount: 0 };
       this.emit('action', { token, action: 'check' });
     } else if (action === 'call') {
       const a = Math.min(toCall, p.stack);
       p.stack -= a; p.betStreet += a; p.betHand += a; this.potTotal += a;
       if (p.stack === 0) p.allIn = true;
       if (this.state === 'preflop') p.vpip = true;
+      p.lastAction = { action: 'call', amount: a };
       this.emit('action', { token, action: 'call', amount: a });
     } else if (action === 'raise') {
       const minTo = this.minRaiseTo(token);
@@ -253,6 +279,8 @@ class PokerEngine {
           });
         }
       }
+      p.lastAction = { action: p.allIn ? 'allin' : 'raise', amount: clamped };
+      if (clamped > this.currentBet || raiseSize > 0) this.lastAggressor = token;
       this.emit('action', { token, action: 'raise', to: clamped });
     }
 
@@ -297,8 +325,11 @@ class PokerEngine {
   }
 
   nextStreet() {
-    // reset street bets
-    for (const p of this.players.values()) p.betStreet = 0;
+    // reset street bets + plate actions; aggressor resets each street
+    for (const p of this.players.values()) { p.betStreet = 0; p.lastAction = null; }
+    this.runout = false;
+    // lastAggressor clears only when a NEW street is dealt (below),
+    // never on river -> showdown, where it decides who shows first.
     this.currentBet = 0;
     this.lastRaiseSize = this.bigBlind;
     this.actingToken = null;
@@ -318,11 +349,15 @@ class PokerEngine {
     } else if (this.state === 'river') {
       return this.showdown();
     }
+    this.lastAggressor = null;
     this.emit('street', { street: this.state, board: this.board.map(cardToString) });
 
     if (canBet.length <= 1) {
-      // run out the board if only one player can act (or none)
-      return this.nextStreet();
+      // All-in runout: ONE street per server tick so the board lands
+      // card-by-card under the showdown music, never all at once.
+      this.runout = true;
+      this.actingToken = null; this.toAct = [];
+      return { ok: true, runout: true };
     }
     this.toAct = this.orderedTokens(this.dealerIndex).filter(t => {
       const q = this.players.get(t);
@@ -332,21 +367,19 @@ class PokerEngine {
   }
 
   showdown() {
-    this.state = 'showdown';
+    // Betting is done. Enter the REVEAL phase: last aggressor shows
+    // first (must show), then seat order — each later player picks
+    // SHOW or MUCK (beat hands may muck unseen). 5s hidden timer per
+    // player; no pick = auto-show. Payout lands when reveal completes.
+    this.state = 'reveal';
     this.actingToken = null;
-    // only players actually dealt in can contest the pot
+    this.runout = false;
     const inHand = [...this.players.values()].filter(p => !p.folded && !p.sittingOut && p.hole.length === 2);
-
-    // evaluate
     const scored = inHand.map(p => ({
-      token: p.token,
+      token: p.token, seat: p.seat,
       result: evaluate7([...p.hole, ...this.board]),
       betHand: p.betHand,
     }));
-
-    // build side pots from distinct bet levels (ascending).
-    // Every committed chip counts — including chips from players who folded.
-    // (Using only non-folded bet levels would strand folded players' chips.)
     const contributors = [...this.players.values()].filter(p => !p.sittingOut && p.betHand > 0);
     const levels = [...new Set(contributors.map(p => p.betHand))].sort((a, b) => a - b);
     const pots = [];
@@ -361,15 +394,14 @@ class PokerEngine {
       });
       prev = lvl;
     }
-
     const winners = [];
     for (const pot of pots) {
       const contenders = scored.filter(s => pot.eligible.includes(s.token));
+      if (!contenders.length) continue;
       const bestScore = Math.max(...contenders.map(c => c.result.score));
       const potWinners = contenders.filter(c => c.result.score === bestScore);
       const share = Math.floor(pot.amount / potWinners.length);
       let remainder = pot.amount - share * potWinners.length;
-      // remainder goes to earliest seat order from button
       const order = this.orderedTokens(this.dealerIndex);
       const sorted = [...potWinners].sort(
         (a, b) => order.indexOf(a.token) - order.indexOf(b.token)
@@ -378,41 +410,109 @@ class PokerEngine {
         let amt = share;
         if (remainder > 0) { amt++; remainder--; }
         const p = this.players.get(w.token);
-        p.stack += amt;
-        winners.push({ token: w.token, seat: p.seat, name: p.name, amount: amt, hand: w.result.name });
+        const ex = winners.find(x => x.token === w.token);
+        if (ex) ex.amount += amt; // side pots merge into one win per player
+        else winners.push({ token: w.token, seat: p.seat, name: p.name, amount: amt, hand: w.result.name });
       }
     }
-
-    // Pot is paid out — clear it so the middle reads empty until next hand.
-    // (Only startHand used to reset potTotal; the handEnd broadcast in between
-    // kept painting the old pot in the middle.)
-    this.potTotal = 0;
-
-    // players with 0 stack sit out next hand
-    for (const p of this.players.values()) {
-      if (p.stack <= 0) p.sittingOut = true;
+    // Reveal order: last aggressor first, then clockwise seat order.
+    const seatOrder = this.orderedTokens(this.dealerIndex)
+      .filter(t => inHand.some(p => p.token === t));
+    let order = seatOrder;
+    if (this.lastAggressor && seatOrder.includes(this.lastAggressor)) {
+      const i = seatOrder.indexOf(this.lastAggressor);
+      order = [...seatOrder.slice(i), ...seatOrder.slice(0, i)];
     }
+    this.reveal = {
+      order, idx: 0, decisions: {}, winners, scored,
+      deadline: Date.now() + 5000, startedAt: Date.now(),
+    };
+    this.emit('revealStart', {
+      hand: this.handNumber,
+      order: order.map(t => this.players.get(t).seat),
+    });
+    return { ok: true, reveal: true };
+  }
 
+  // Current shower picks show/muck. First (aggressor) must show.
+  revealAct(token, choice) {
+    if (this.pendingShow && token === this.pendingShow.token) {
+      if (choice !== 'show') return { ok: false, error: 'show-only' };
+      const p = this.players.get(token);
+      this.pendingShow.shown = true;
+      if (this.lastResult && p) {
+        this.lastResult.showdown = [{
+          token, seat: p.seat, name: p.name,
+          hole: p.hole.map(cardToString), handName: '',
+        }];
+      }
+      this.emit('revealShown', { seat: p ? p.seat : -1 });
+      this.pendingShow = null;
+      return { ok: true };
+    }
+    const r = this.reveal;
+    if (!r) return { ok: false, error: 'no-reveal' };
+    if (r.order[r.idx] !== token) return { ok: false, error: 'not-your-reveal' };
+    if (choice !== 'show' && choice !== 'muck') return { ok: false, error: 'bad-choice' };
+    if (r.idx === 0 && choice === 'muck') return { ok: false, error: 'must-show' };
+    r.decisions[token] = choice;
+    const p = this.players.get(token);
+    this.emit(choice === 'show' ? 'revealShown' : 'revealMucked', { seat: p ? p.seat : -1 });
+    r.idx++;
+    r.deadline = Date.now() + 5000;
+    this.advanceReveal();
+    return { ok: true };
+  }
+
+  // Skip decided seats (leavers); finalize when everyone has decided.
+  advanceReveal() {
+    const r = this.reveal;
+    if (!r) return;
+    while (r.idx < r.order.length && (r.order[r.idx] in r.decisions)) r.idx++;
+    if (r.idx >= r.order.length) this.finalizeReveal();
+    else r.deadline = Date.now() + 5000;
+  }
+
+  // 5s hidden timer expired: current shower auto-shows; an uncontested
+  // winner who never tapped SHOW auto-mucks (cards stay unseen).
+  revealTimeout() {
+    if (this.pendingShow && Date.now() >= this.pendingShow.deadline) {
+      this.pendingShow = null;
+      return true;
+    }
+    const r = this.reveal;
+    if (!r || Date.now() < r.deadline) return false;
+    return this.revealAct(r.order[r.idx], 'show').ok;
+  }
+
+  finalizeReveal() {
+    const r = this.reveal;
+    if (!r) return;
+    for (const w of r.winners) {
+      const p = this.players.get(w.token);
+      if (p) p.stack += w.amount;
+    }
+    this.potTotal = 0;
+    for (const p of this.players.values()) if (p.stack <= 0) p.sittingOut = true;
     this.lastResult = {
       hand: this.handNumber,
       board: this.board.map(cardToString),
-      winners,
-      showdown: scored.map(s => ({
-        token: s.token,
-        name: this.players.get(s.token).name,
-        hole: s.hole || [],
-        handName: s.result.name,
-      })),
+      winners: r.winners,
+      showdown: r.order.map(t => {
+        const p = this.players.get(t);
+        const s = r.scored.find(x => x.token === t);
+        const shown = r.decisions[t] === 'show';
+        return {
+          token: t, seat: p ? p.seat : -1, name: p ? p.name : '',
+          hole: shown && p ? p.hole.map(cardToString) : [],
+          handName: shown && s ? s.result.name : '',
+          mucked: !shown,
+        };
+      }),
     };
-    // attach hole cards for reveal
-    for (const s of this.lastResult.showdown) {
-      const p = this.players.get(s.token);
-      s.hole = p.hole.map(cardToString);
-    }
-
-    this.emit('handEnd', this.lastResult);
+    this.reveal = null;
     this.state = 'waiting';
-    return { ok: true, result: this.lastResult };
+    this.emit('handEnd', this.lastResult);
   }
 
   endHand(winnerToken, byFold) {
@@ -434,6 +534,9 @@ class PokerEngine {
     for (const pl of this.players.values()) {
       if (pl.stack <= 0) pl.sittingOut = true;
     }
+    // Uncontested win: winner gets a simultaneous 5s SHOW-only window;
+    // no tap = auto-muck unseen. Next hand waits out the window.
+    this.pendingShow = { token: winnerToken, seat: w.seat, deadline: Date.now() + 5000, shown: false };
     this.emit('handEnd', this.lastResult);
     this.state = 'waiting';
     this.actingToken = null;
@@ -467,9 +570,15 @@ class PokerEngine {
         hasCards,
         inHand: hasCards && !pl.folded,
         dealer: i === this.dealerIndex,
+        smallBlind: i === this.sbSeat && this.state !== 'waiting',
+        bigBlind: i === this.bbSeat && this.state !== 'waiting',
+        lastAction: pl.lastAction || null,
         acting: tok === this.actingToken,
         // hole cards only for the requesting player
-        hole: isMe ? pl.hole.map(cardToString) : (this.state === 'showdown' ? [] : null),
+        hole: (isMe || (this.reveal && this.reveal.decisions[tok] === 'show')
+          || (this.lastResult && (this.lastResult.showdown || []).some(x => x.token === tok && x.hole && x.hole.length === 2)
+              && this.state === 'waiting'))
+          ? pl.hole.map(cardToString) : null,
       };
     });
     return {
@@ -486,6 +595,18 @@ class PokerEngine {
       minRaiseTo: me && this.actingToken === forToken ? this.minRaiseTo(forToken) : null,
       maxRaiseTo: me && this.actingToken === forToken ? this.maxRaiseTo(forToken) : null,
       lastResult: this.lastResult,
+      runout: !!this.runout,
+      reveal: this.reveal ? {
+        order: this.reveal.order.map(t => { const q = this.players.get(t); return q ? q.seat : -1; }),
+        currentSeat: (() => { const q = this.players.get(this.reveal.order[this.reveal.idx]); return q ? q.seat : -1; })(),
+        mustShow: this.reveal.idx === 0,
+        decisions: Object.fromEntries(Object.entries(this.reveal.decisions)
+          .map(([t, c]) => { const q = this.players.get(t); return [q ? q.seat : -1, c]; })),
+        uncontested: false,
+      } : (this.pendingShow ? {
+        order: [this.pendingShow.seat], currentSeat: this.pendingShow.seat,
+        mustShow: false, decisions: {}, uncontested: true,
+      } : null),
       // authoritative seat for the requester (-1 = not seated). Clients
       // MUST trust this over their local mySeat to self-heal desync.
       yourSeat: me ? me.seat : -1,

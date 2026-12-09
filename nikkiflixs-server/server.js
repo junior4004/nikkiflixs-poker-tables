@@ -309,6 +309,40 @@ function maybeStartHand(tableId) {
   }
 }
 
+// ---- Showdown reveal + all-in runout drivers ----
+// Reveal: 5s hidden timer per shower (engine deadline); expiry
+// auto-shows. Runout: one board street per tick under the music.
+const revealTimers = new Map();
+const runoutTimers = new Map();
+function armRevealRunout(tableId) {
+  const room = rooms.getTable(tableId);
+  if (!room) return;
+  const eng = room.engine;
+  const old = revealTimers.get(tableId);
+  if (old) { clearTimeout(old); revealTimers.delete(tableId); }
+  const deadline = eng.reveal ? eng.reveal.deadline
+    : eng.pendingShow ? eng.pendingShow.deadline : 0;
+  if (deadline) {
+    const t = setTimeout(() => {
+      revealTimers.delete(tableId);
+      const r = rooms.getTable(tableId);
+      if (r && r.engine.revealTimeout()) syncTable(tableId);
+      else if (r) syncTable(tableId);
+    }, Math.max(30, deadline - Date.now() + 30));
+    if (t.unref) t.unref();
+    revealTimers.set(tableId, t);
+  }
+  if (eng.runout && !runoutTimers.has(tableId)) {
+    const t = setTimeout(() => {
+      runoutTimers.delete(tableId);
+      const r = rooms.getTable(tableId);
+      if (r && r.engine.runout) { r.engine.nextStreet(); syncTable(tableId); }
+    }, 1700);
+    if (t.unref) t.unref();
+    runoutTimers.set(tableId, t);
+  }
+}
+
 // flush engine events as targeted/room broadcasts, then send fresh states
 function syncTable(tableId) {
   const room = rooms.getTable(tableId);
@@ -383,6 +417,14 @@ function syncTable(tableId) {
     io.to(tableId).emit(ev.type, ev);
   }
   broadcastState(tableId);
+  armRevealRunout(tableId);
+  // Bot shower thinks ~1.1s before show/muck (human gets the full 5s).
+  if (room.engine.reveal) {
+    const cur = room.engine.reveal.order[room.engine.reveal.idx];
+    if (cur && bots.isBot(tableId, cur)) {
+      nextBotAt.set(tableId, Math.max(nextBotAt.get(tableId) || 0, Date.now() + 1100));
+    }
+  }
   // auto-start next hand when waiting and enough players, after the
   // result hold (maybeStartHand enforces it; no stacked timers)
   maybeStartHand(tableId);
@@ -574,6 +616,27 @@ io.on('connection', (socket) => {
     if (!res.ok) socket.emit('error', { code: res.error, msg: 'Action rejected.', min: res.min });
     syncTable(tableId);
   });
+  // ---- Showdown SHOW / MUCK (engine validates order + must-show) ----
+  socket.on('show', () => { const r = requireSeat(); if (!r) return;
+    const res = r.engine.revealAct(token, 'show');
+    if (!res.ok) socket.emit('error', { code: res.error, msg: 'Show rejected.' });
+    syncTable(tableId);
+  });
+  socket.on('muck', () => { const r = requireSeat(); if (!r) return;
+    const res = r.engine.revealAct(token, 'muck');
+    if (!res.ok) socket.emit('error', { code: res.error, msg: 'Muck rejected.' });
+    syncTable(tableId);
+  });
+  // ---- Emotions: seated player taps a face, whole table sees it ----
+  socket.on('emotion', (msg = {}) => {
+    if (!tableId || !token) return;
+    const room = rooms.getTable(tableId);
+    const me = room && room.engine.players.get(token);
+    if (!me) return;
+    const kinds = ['laugh', 'angry', 'smile', 'sad', 'yawn', 'wow'];
+    if (!kinds.includes(msg.kind)) return;
+    io.to(tableId).emit('emotion', { seat: me.seat, kind: msg.kind });
+  });
   // ---- Table voice relay (WebRTC signaling) ----
   // Session-authenticated by construction: the sender's identity comes
   // from THIS socket's join/resume (the tableId/token closure), never
@@ -651,6 +714,7 @@ setInterval(() => {
   for (const meta of [...scaler.copies.values()]) {
     const room = meta.room;
     if (room.engine.state === 'waiting') {
+      if (room.engine.pendingShow && bots.tickTable(meta.id)) { syncTable(meta.id); continue; }
       // Kick off a hand on an idle bot-only copy — through the same
       // result-hold gate as syncTable. (This branch used to call
       // startHand() directly, dealing the next hand one tick after the

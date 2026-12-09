@@ -297,7 +297,9 @@ class BotManager {
     const cfg = this.configFor(tableId);
     const { humans } = this.counts(tableId);
     if (humans >= cfg.maxSeats) return 0;
-    return Math.max(0, cfg.maxSeats - cfg.displayOpen - humans);
+    // Table ALWAYS looks full (Jerry): bots fill every chair, no
+    // display-open empties. A joining human takes a bot's exact seat.
+    return Math.max(0, cfg.maxSeats - humans);
   }
 
   // Reconcile: top up or trim bots toward the target. Safe to call often
@@ -331,7 +333,7 @@ class BotManager {
         // Promise never leaves: name guard, and the seat-5 bot on
         // scaled tables, both rebuy in place at zero coins.
         p.stack = eng.startingStack;
-        p.sittingOut = false;
+        p.sittingOut = eng.state !== 'waiting'; // rebuy waits for next hand, never unsits mid-hand with no cards
         continue;
       }
       if (bt.has(token)) {
@@ -340,9 +342,22 @@ class BotManager {
         removedNames.add(p.name);
         this.removeBot(tableId, token);
       } else if (eng.state === 'waiting') {
-        // Broke human, between hands: out. Socket stays attached.
-        removedNames.add(p.name);
-        eng.removePlayer(token);
+        // Broke human stays seated (sit once, stay seated): free
+        // rebuy to the table buy-in between hands, same chair.
+        p.stack = Math.min(eng.startingStack, 1000);
+        p.sittingOut = false;
+      }
+    }
+
+    // Sane stacks: a bot that ran a low table up past 3x the buy-in
+    // rotates out between hands (fresh name/stack takes the seat);
+    // Promise caps back to the buy-in in place, she never leaves.
+    if (eng.state === 'waiting') {
+      for (const [token, p] of [...eng.players]) {
+        if (!bt.has(token) || p.stack <= eng.startingStack * 3) continue;
+        if (p.seat === this.promiseSeatFor(tableId) || isPromiseName(p.name)) {
+          p.stack = eng.startingStack;
+        } else { removedNames.add(p.name); this.removeBot(tableId, token); }
       }
     }
 
@@ -396,14 +411,17 @@ class BotManager {
     const bt = this.tokensFor(tableId);
     // unique name per table
     const used = new Set([...eng.players.values()].map(p => p.name));
-    const pool = BOT_NAMES.filter(n => !used.has(n) && !(excludeNames && excludeNames.has(n)));
-    if (!pool.length) return false;
-    const name = pool[Math.floor(Math.random() * pool.length)];
-    const token = randomUUID(); // UUID, exactly like a human token
-    // Seat Promise's chair first so every active copy has her seated.
     const promiseSeat = this.promiseSeatFor(tableId);
     const wantSeat = promiseSeat >= 0 && eng.seats[promiseSeat] === null ? promiseSeat : undefined;
-    const seat = eng.addPlayer(token, name, eng.startingStack, wantSeat);
+    const pool = BOT_NAMES.filter(n => !used.has(n) && !(excludeNames && excludeNames.has(n)));
+    if (!pool.length && wantSeat === undefined) return false;
+    // Promise's chair IS Promise, by name, every time.
+    const name = wantSeat !== undefined ? 'Promise'
+      : pool[Math.floor(Math.random() * pool.length)];
+    const token = randomUUID(); // UUID, exactly like a human token
+    // Distinct sane stacks around the buy-in (never identical, never absurd).
+    const stack = Math.round(eng.startingStack * (0.55 + Math.random() * 0.9));
+    const seat = eng.addPlayer(token, name, stack, wantSeat);
     if (seat < 0) return false;
     bt.add(token);
     return true;
@@ -451,6 +469,33 @@ class BotManager {
     const room = this.rooms.getTable(tableId);
     if (!room) return false;
     const eng = room.engine;
+    // Showdown reveal: bot shower decides — aggressor shows, winners
+    // and hands beating everything shown show, beat hands muck unseen.
+    if (eng.reveal) {
+      const cur = eng.reveal.order[eng.reveal.idx];
+      if (!cur || !this.isBot(tableId, cur)) return false;
+      const r = eng.reveal;
+      let choice = 'show';
+      if (r.idx > 0) {
+        const mine = r.scored.find(x => x.token === cur);
+        const shownScores = r.order.slice(0, r.idx)
+          .filter(t => r.decisions[t] === 'show')
+          .map(t => (r.scored.find(x => x.token === t) || {}).result)
+          .filter(Boolean).map(x => x.score);
+        const isWinner = r.winners.some(w => w.token === cur);
+        if (!isWinner && mine && shownScores.length
+            && mine.result.score < Math.max(...shownScores)) choice = 'muck';
+      }
+      return eng.revealAct(cur, choice).ok;
+    }
+    // Uncontested bot winner: shows about half the time, else lets the
+    // 5s window expire unseen.
+    if (eng.pendingShow && this.isBot(tableId, eng.pendingShow.token)
+        && !eng.pendingShow.botDecided) {
+      eng.pendingShow.botDecided = true;
+      if (rng() < 0.5) return eng.revealAct(eng.pendingShow.token, 'show').ok;
+      return false;
+    }
     const acting = eng.actingToken;
     if (!acting) return false;
     // Safety net: an acting player with no legal actions (shouldn't happen)
