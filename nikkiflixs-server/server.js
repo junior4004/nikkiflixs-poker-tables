@@ -10,6 +10,7 @@ const { Server } = require('socket.io');
 const { RoomManager } = require('./roomManager');
 const { BotManager } = require('./bots');
 const { registerAccountRoutes } = require('./accounts');
+const { registerPaymentRoutes } = require('./payments');
 const { registerFriendRoutes } = require('./friends');
 const { registerSocialRoutes, recordHandResult, participantsFromEngine } = require('./social');
 const { registerHandLogRoutes } = require('./handlog');
@@ -138,6 +139,7 @@ const MAX_SOCKETS = parseInt(process.env.MAX_SOCKETS || '500', 10);
 const app = express();
 app.use(express.json());
 registerAccountRoutes(app);
+registerPaymentRoutes(app); // wallet + PayPal verify (fail-closed without PAYPAL_SECRET)
 registerHandLogRoutes(app);
 
 // ---- table scaling: 24 colour/stakes families, auto-spawn copies ----

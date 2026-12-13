@@ -120,7 +120,7 @@ function findUser(username) {
 }
 
 function publicUser(u) {
-  return { username: u.username, role: u.role, createdAt: u.createdAt };
+  return { username: u.username, role: u.role, createdAt: u.createdAt, avatar: u.avatar || null };
 }
 
 function issueSession(u) {
