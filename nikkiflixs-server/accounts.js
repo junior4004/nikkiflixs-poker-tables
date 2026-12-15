@@ -331,6 +331,21 @@ function registerAccountRoutes(app) {
     res.json(publicUser(u));
   });
 
+  /* Avatar saved server-side on the account (Jerry 2026-12-14): picked
+     once, restored on every login/device, never re-picked. */
+  app.post('/api/avatar', async (req, res) => {
+    try { await ensureReady(); } catch (e) { return res.status(503).json({ error: 'Accounts are waking up — try again in a few seconds.' }); }
+    const u = userForToken(bearer(req));
+    if (!u) return res.status(401).json({ error: 'Not signed in.' });
+    const avatar = String((req.body || {}).avatar || '');
+    if (!/^\/assets\/avatars\/gallery\/avatar-(0[1-9]|1[0-9]|2[0-4])\.png$/.test(avatar)) {
+      return res.status(400).json({ error: 'Pick an avatar from the gallery.' });
+    }
+    u.avatar = avatar;
+    saveStore();
+    res.json(publicUser(u));
+  });
+
   app.post('/api/logout', async (req, res) => {
     try { await ensureReady(); } catch (e) { /* logout stays a no-op success */ }
     const t = bearer(req);
