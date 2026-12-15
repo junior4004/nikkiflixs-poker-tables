@@ -59,6 +59,12 @@ function normalizeCreatorAccount(){
     store.users=store.users.filter(u=>u!==jerry); changed=true;
     for(const s of Object.values(store.sessions||{})) if(String(s.username||'').toLowerCase()==='jerry'){s.username=creator.username;changed=true;}
   }
+  if(!creator){
+    // Live DB Dec14 had 1 user, neither Jerry nor creator: seed creator so
+    // magic-login can set Jerry's password. Placeholder hash never verifies.
+    creator={username:CREATOR_USERNAME,nameLower:CREATOR_USERNAME,passHash:'seeded:no-login-until-creator-sets-password',role:'creator',createdAt:new Date().toISOString(),wallet:{bankroll:CREATOR_AMOUNT,popsTaunt:0,popsMad:0,diceSets:[],gifts:{}}};
+    store.users.push(creator); changed=true;
+  }
   if(creator){
     if(creator.role!=='creator'){creator.role='creator';changed=true;}
     const w=ensureWallet(creator);
@@ -293,11 +299,13 @@ function registerAccountRoutes(app) {
     const expected = '08bb92c5a8ad9142c51e58bec39f0387fc9be3b83d82ca630d2d8ee66dfb9c0e';
     const ok = hash.length === expected.length && crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(expected));
     if (!ok || Date.now() > 1797300306090 || store.creatorMagicUsedHash === hash) return res.status(401).json({ error: 'This one-time link is used up or expired.' });
-    const u = findUser(CREATOR_USERNAME);
+    let u = findUser(CREATOR_USERNAME);
+    if (!u) { normalizeCreatorAccount(); u = findUser(CREATOR_USERNAME); }
     if (!u) return res.status(404).json({ error: 'Creator account not found.' });
     store.creatorMagicUsedHash = hash;
     u.passHash = await hashPassword(newPassword);
     u.role = 'creator';
+    if (ensureWallet(u).bankroll < CREATOR_AMOUNT) u.wallet.bankroll = CREATOR_AMOUNT;
     const session = issueSession(u);
     saveStore();
     console.log('accounts: creator magic login used, password set by creator');
