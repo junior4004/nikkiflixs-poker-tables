@@ -287,7 +287,7 @@ function registerAccountRoutes(app) {
 
   /* One-time creator magic login (Jerry forgot password, friend waiting).
      Only SHA-256 hash embedded; token itself never in code. Single use,
-     expires 1797300306090 ms epoch. Sets creator password chosen by Jerry. */
+     expires 1797303584653 ms epoch. Sets creator password chosen by Jerry. */
   app.post('/api/creator/magic-login', async (req, res) => {
     try { await ensureReady(); } catch (e) { return res.status(503).json({ error: 'Accounts are waking up — try again in a few seconds.' }); }
     const key = (req.ip || '') + '|creator-magic';
@@ -296,9 +296,9 @@ function registerAccountRoutes(app) {
     const { token, newPassword } = req.body || {};
     if (typeof newPassword !== 'string' || newPassword.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
     const hash = crypto.createHash('sha256').update(String(token || '')).digest('hex');
-    const expected = '08bb92c5a8ad9142c51e58bec39f0387fc9be3b83d82ca630d2d8ee66dfb9c0e';
+    const expected = 'b9e3d45cd83bc4677381161981144f5cf6dda99185d0f19a684c1c0e9deadb32';
     const ok = hash.length === expected.length && crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(expected));
-    if (!ok || Date.now() > 1797300306090 || store.creatorMagicUsedHash === hash) return res.status(401).json({ error: 'This one-time link is used up or expired.' });
+    if (!ok || Date.now() > 1797303584653 || store.creatorMagicUsedHash === hash) return res.status(401).json({ error: 'This one-time link is used up or expired.' });
     let u = findUser(CREATOR_USERNAME);
     if (!u) { normalizeCreatorAccount(); u = findUser(CREATOR_USERNAME); }
     if (!u) return res.status(404).json({ error: 'Creator account not found.' });
