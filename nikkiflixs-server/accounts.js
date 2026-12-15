@@ -14,6 +14,7 @@ const crypto = require('crypto');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const STORE_PATH = path.join(DATA_DIR, 'accounts.json');
 const CREATOR_USERNAME = (process.env.CREATOR_USERNAME || 'thecreator').toLowerCase();
+const CREATOR_AMOUNT = 8000000; // double top Whale pack 4,000,000
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const USE_PG = !!process.env.DATABASE_URL;
 
@@ -42,11 +43,37 @@ function loadStoreFile() {
 
 let store = USE_PG ? { users: [], sessions: {} } : loadStoreFile();
 if (!Array.isArray(store.codes)) store.codes = []; // gift codes (admin tool)
+
+function ensureWallet(u){ if(!u.wallet||typeof u.wallet.bankroll!=='number') u.wallet={bankroll:0,popsTaunt:0,popsMad:0,diceSets:[],gifts:{}}; return u.wallet; }
+function normalizeCreatorAccount(){
+  let changed=false;
+  let creator=store.users.find(u=>u.nameLower===CREATOR_USERNAME)||null;
+  const jerry=store.users.find(u=>u.nameLower==='jerry')||null;
+  if(jerry && !creator){
+    // Jerry order Dec14: wipe regular Jerry account, only creator remains.
+    // Convert in place so his existing password keeps working; login name becomes creator username.
+    jerry.username=CREATOR_USERNAME; jerry.nameLower=CREATOR_USERNAME; creator=jerry; changed=true;
+    for(const s of Object.values(store.sessions||{})) if(String(s.username||'').toLowerCase()==='jerry'){s.username=CREATOR_USERNAME;changed=true;}
+  } else if(jerry && creator && jerry!==creator){
+    ensureWallet(creator).bankroll=Math.max(ensureWallet(creator).bankroll, ensureWallet(jerry).bankroll||0);
+    store.users=store.users.filter(u=>u!==jerry); changed=true;
+    for(const s of Object.values(store.sessions||{})) if(String(s.username||'').toLowerCase()==='jerry'){s.username=creator.username;changed=true;}
+  }
+  if(creator){
+    if(creator.role!=='creator'){creator.role='creator';changed=true;}
+    const w=ensureWallet(creator);
+    if(w.bankroll<CREATOR_AMOUNT){w.bankroll=CREATOR_AMOUNT;changed=true;}
+  }
+  for(const u of store.users){ const r=u.nameLower===CREATOR_USERNAME?'creator':'player'; if(u.role!==r){u.role=r;changed=true;} }
+  if(changed) saveStore();
+  return creator;
+}
+
 let dbReady = !USE_PG;
 let dbInitPromise = null;
 
 function ensureReady() {
-  if (!USE_PG) return Promise.resolve();
+  if (!USE_PG) { normalizeCreatorAccount(); return Promise.resolve(); }
   if (dbReady) return Promise.resolve();
   if (!dbInitPromise) {
     dbInitPromise = (async () => {
@@ -57,6 +84,7 @@ function ensureReady() {
         if (!Array.isArray(store.codes)) store.codes = [];
       }
       dbReady = true;
+      normalizeCreatorAccount();
       console.log('accounts: postgres store ready, users:', store.users.length);
     })().catch((e) => {
       dbInitPromise = null;
@@ -120,7 +148,7 @@ function findUser(username) {
 }
 
 function publicUser(u) {
-  return { username: u.username, role: u.role, createdAt: u.createdAt, avatar: u.avatar || null };
+  u.role=u.nameLower===CREATOR_USERNAME?'creator':'player'; return { username: u.username, role: u.role, createdAt: u.createdAt, avatar: u.avatar || null, bankroll: ensureWallet(u).bankroll };
 }
 
 function issueSession(u) {
@@ -187,7 +215,7 @@ function registerAccountRoutes(app) {
         passHash,
         role: String(username).toLowerCase() === CREATOR_USERNAME ? 'creator' : 'player',
         createdAt: new Date().toISOString(),
-        wallet: { bankroll: 0, popsTaunt: 0, popsMad: 0, diceSets: [], gifts: {} }
+        wallet: { bankroll: String(username).toLowerCase()===CREATOR_USERNAME?CREATOR_AMOUNT:0, popsTaunt: 0, popsMad: 0, diceSets: [], gifts: {} }
       };
       store.users.push(u);
       const token = issueSession(u);
@@ -362,4 +390,4 @@ function registerAccountRoutes(app) {
   });
 }
 
-module.exports = { registerAccountRoutes, _store: () => store, userForToken, findUser, saveStore, ensureReady };
+module.exports = { registerAccountRoutes, _store: () => store, userForToken, findUser, saveStore, ensureReady, CREATOR_USERNAME, CREATOR_AMOUNT, normalizeCreatorAccount };

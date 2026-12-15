@@ -9,7 +9,8 @@ const path = require('path');
 const { Server } = require('socket.io');
 const { RoomManager } = require('./roomManager');
 const { BotManager } = require('./bots');
-const { registerAccountRoutes } = require('./accounts');
+const accounts = require('./accounts');
+const { registerAccountRoutes } = accounts;
 const { registerPaymentRoutes } = require('./payments');
 const { registerFriendRoutes } = require('./friends');
 const { registerSocialRoutes, recordHandResult, participantsFromEngine } = require('./social');
@@ -17,6 +18,9 @@ const { registerHandLogRoutes } = require('./handlog');
 const { TableScaler, FAMILIES, parseTableRef, validateBuyIn, CLONE_BUY_IN } = require('./scaling');
 
 const PROTOCOL_V = 1;
+const CREATOR_AMOUNT = accounts.CREATOR_AMOUNT || 8000000;
+async function accountFromMsg(msg){ try{ await accounts.ensureReady(); }catch(e){ return null; } return msg && msg.accountToken ? accounts.userForToken(msg.accountToken) : null; }
+function isCreatorAccount(u){ return !!u && u.nameLower===accounts.CREATOR_USERNAME; }
 const PORT = process.env.PORT || 3000;
 // ---- Pace: live play runs at the EXACT speed of the local tap-tested
 // approved table (Jerry, 2026-12-06). Defaults below are the measured
@@ -483,7 +487,7 @@ io.on('connection', (socket) => {
   // Reconnect with the same token: the token finds the player's ACTUAL
   // copy even if the client sends a colour or family. Same seat, same
   // hand if still live. Bot tokens can never resume.
-  socket.on('resume', (msg = {}) => {
+  socket.on('resume', async (msg = {}) => {
     if (stale(msg)) return;
     const seated = msg.token ? scaler.findToken(msg.token) : null;
     if (!seated || seated.isBot) {
@@ -491,24 +495,30 @@ io.on('connection', (socket) => {
       return;
     }
     const meta = seated.meta;
+    const account = await accountFromMsg(msg);
+    const creator = isCreatorAccount(account);
+    if (creator){ seated.player.name=account.username; seated.player.isCreator=true; seated.player.accountUsername=account.username; seated.player.stack=Math.max(seated.player.stack||0, CREATOR_AMOUNT); }
     enterCopy(meta);
     token = msg.token;
     rooms.attach(tableId, token, socket.id);
     socket.emit('joined', {
       token, ...scaler.describe(meta), resumed: true,
       seat: seated.player.seat, requestedTable: msg.table || null,
+      role: creator?'creator':(account?'player':null), username: account?account.username:null, stack: seated.player.stack,
     });
     socket.emit('room', statePayload(tableId, token));
     broadcastState(tableId);
   });
 
-  socket.on('join', (msg = {}) => {
+  socket.on('join', async (msg = {}) => {
     // msg: { table, token, v, name, buyIn, seat, avatarKey }
     // table may be a colour ('blue'), family ('blue-mid'), copy id
     // ('blue-mid-001'), or legacy 'red'/'emerald'. The 'joined' reply
     // always names the ACTUAL copy seated.
     if (stale(msg)) return;
     const avatarKey = (typeof msg.avatarKey === 'string' && /^avatar-\d{1,2}$/.test(msg.avatarKey)) ? msg.avatarKey : '';
+    const account = await accountFromMsg(msg);
+    const creator = isCreatorAccount(account);
     const parsed = parseTableRef(msg.table);
     let joinToken = msg.token || null;
     let seated = joinToken ? scaler.findToken(joinToken) : null;
@@ -519,12 +529,14 @@ io.on('connection', (socket) => {
     if (seated && (!parsed || seated.meta.family.id === parsed.family.id)) {
       const meta = seated.meta;
       if (avatarKey) seated.player.avatarKey = avatarKey;
+      if (creator){ seated.player.name=account.username; seated.player.isCreator=true; seated.player.accountUsername=account.username; seated.player.stack=Math.max(seated.player.stack||0, CREATOR_AMOUNT); }
       enterCopy(meta);
       token = joinToken;
       rooms.attach(tableId, token, socket.id);
       socket.emit('joined', {
         token, ...scaler.describe(meta), resumed: true,
         seat: seated.player.seat, requestedTable: msg.table || null,
+        role: creator?'creator':(account?'player':null), username: account?account.username:null, stack: seated.player.stack,
       });
       socket.emit('room', statePayload(tableId, token));
       broadcastState(tableId);
@@ -537,7 +549,7 @@ io.on('connection', (socket) => {
     }
     // Buy-in validated per family BEFORE any table switch, so a bad
     // buy-in never costs the player their current seat.
-    const buy = validateBuyIn(parsed.family, msg.buyIn);
+    const buy = creator ? { ok:true, amount: CREATOR_AMOUNT } : validateBuyIn(parsed.family, msg.buyIn);
     if (!buy.ok) { socket.emit('error', buy); return; }
     const r = scaler.resolveForJoin(msg.table);
     if (r.error) { socket.emit('error', r.error); return; }
@@ -555,23 +567,34 @@ io.on('connection', (socket) => {
     // Seat the human; a bot yields if needed (never Promise's seat 5).
     // Mid-hand joiners sit out until the next deal (SIT IN waits out
     // the current hand) — engine.addPlayer enforces that.
-    const joinedSeat = bots.seatHuman(meta.id, joinToken, msg.name || 'Player', buy.amount, msg.seat, avatarKey);
+    const joinedSeat = bots.seatHuman(meta.id, joinToken, account ? account.username : (msg.name || 'Player'), buy.amount, msg.seat, avatarKey);
     if (joinedSeat < 0) {
       socket.emit('error', { code: 'table-full', msg: 'Table is full. Try another table.' });
       return;
     }
+    { const p=meta.room.engine.players.get(joinToken); if(p&&creator){p.isCreator=true;p.accountUsername=account.username;} }
     enterCopy(meta);
     token = joinToken;
     rooms.attach(tableId, token, socket.id);
     socket.emit('joined', {
       token, ...scaler.describe(meta), seat: joinedSeat,
       buyIn: buy.amount, requestedTable: msg.table || null,
+      role: creator?'creator':(account?'player':null), username: account?account.username:null, stack: buy.amount,
     });
     socket.emit('room', statePayload(tableId, token));
     broadcastState(tableId);
     syncTable(tableId);
   });
 
+  socket.on('creatorReload', async (msg = {}) => {
+    const r = tableId && rooms.getTable(tableId);
+    const p = r && token && r.engine.players.get(token);
+    const account = await accountFromMsg(msg);
+    if (!p || !(p.isCreator || isCreatorAccount(account))) { socket.emit('error',{code:'creator-only',msg:'Creator only.'}); return; }
+    p.isCreator=true; p.stack=(p.stack||0)+CREATOR_AMOUNT;
+    socket.emit('creatorReloaded',{stack:p.stack,added:CREATOR_AMOUNT});
+    syncTable(tableId);
+  });
   // Broke human reloads to the starting stack, back in the next hand.
   socket.on('rebuy', () => {
     const r = tableId && rooms.getTable(tableId);
@@ -580,8 +603,9 @@ io.on('connection', (socket) => {
       socket.emit('error', { code: 'not-joined', msg: 'Join a table first.' });
       return;
     }
-    if (p.stack > 0) return;
-    p.stack = Math.min(r.engine.startingStack, CLONE_BUY_IN);
+    if (p.stack > 0 && !p.isCreator) return;
+    if (p.isCreator) { if(p.stack>=CREATOR_AMOUNT) return; p.stack=CREATOR_AMOUNT; }
+    else p.stack = Math.min(r.engine.startingStack, CLONE_BUY_IN);
     p.sittingOut = r.engine.state !== 'waiting';
     syncTable(tableId);
   });
