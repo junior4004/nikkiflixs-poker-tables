@@ -86,6 +86,9 @@ class PokerEngine {
       p.folded = true;
       this.toAct = this.toAct.filter(t => t !== token);
     }
+    if (this.state !== 'waiting' && p.betHand > 0) {
+      (this.deadContributors = this.deadContributors || []).push({ token, betHand: p.betHand, folded: true, sittingOut: false });
+    }
     this.seats[p.seat] = null;
     this.players.delete(token);
     if (this.reveal && this.reveal.order.includes(token)
@@ -97,7 +100,7 @@ class PokerEngine {
     }
     if (this.pendingShow && this.pendingShow.token === token) this.pendingShow = null;
     this.emit('playerLeave', { token });
-    if (this.state !== 'waiting') this.checkStreetEnd();
+    if (['preflop','flop','turn','river'].includes(this.state) && !this.reveal && !this.runout) this.checkStreetEnd();
   }
 
   activePlayers() {
@@ -128,6 +131,7 @@ class PokerEngine {
     if (!this.canStartHand()) return false;
     this.handNumber++;
     this.board = [];
+    this.deadContributors = [];
     this.pots = [];
     this.potTotal = 0;
     this.lastResult = null;
@@ -245,7 +249,7 @@ class PokerEngine {
 
   act(token, action, amount = 0) {
     // Server-side validation: every action is checked. Client is never trusted.
-    if (this.state === 'waiting') return { ok: false, error: 'no-hand' };
+    if (this.state === 'waiting' || this.reveal) return { ok: false, error: 'no-hand' };
     if (this.actingToken !== token) return { ok: false, error: 'not-your-turn' };
     const p = this.players.get(token);
     if (!p || p.folded || p.allIn) return { ok: false, error: 'not-active' };
@@ -323,6 +327,7 @@ class PokerEngine {
   }
 
   checkStreetEnd() {
+    if (this.reveal || this.state === 'waiting') { this.actingToken = null; this.toAct = []; return; }
     // remove folded/all-in/sitting-out from toAct defensively
     this.toAct = this.toAct.filter(t => {
       const q = this.players.get(t);
@@ -413,7 +418,7 @@ class PokerEngine {
       result: evaluate7([...p.hole, ...this.board]),
       betHand: p.betHand,
     }));
-    const contributors = [...this.players.values()].filter(p => !p.sittingOut && p.betHand > 0);
+    const contributors = [...this.players.values(), ...(this.deadContributors || [])].filter(p => !p.sittingOut && p.betHand > 0);
     const levels = [...new Set(contributors.map(p => p.betHand))].sort((a, b) => a - b);
     const pots = [];
     const returned = []; // uncalled excess: own money back, NEVER a win

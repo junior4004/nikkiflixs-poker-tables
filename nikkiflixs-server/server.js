@@ -494,6 +494,10 @@ io.on('connection', (socket) => {
       socket.emit('resumeFailed', { code: 'resume-failed' });
       return;
     }
+    const parsedResume = parseTableRef(msg.table);
+    if (parsedResume && seated.meta.family.id !== parsedResume.family.id) {
+      socket.emit('resumeFailed', { code: 'resume-failed' }); return;
+    }
     const meta = seated.meta;
     const account = await accountFromMsg(msg);
     const creator = isCreatorAccount(account);
@@ -567,12 +571,17 @@ io.on('connection', (socket) => {
     // Seat the human; a bot yields if needed (never Promise's seat 5).
     // Mid-hand joiners sit out until the next deal (SIT IN waits out
     // the current hand) — engine.addPlayer enforces that.
+    if (account) { // one seat total per account, every table
+      for (const m of scaler.copies.values()) for (const [tok, pl] of [...m.room.engine.players]) {
+        if (tok !== joinToken && pl.accountUsername === account.username) { m.room.engine.removePlayer(tok); syncTable(m.id); }
+      }
+    }
     const joinedSeat = bots.seatHuman(meta.id, joinToken, account ? account.username : (msg.name || 'Player'), buy.amount, msg.seat, avatarKey);
     if (joinedSeat < 0) {
       socket.emit('error', { code: 'table-full', msg: 'Table is full. Try another table.' });
       return;
     }
-    { const p=meta.room.engine.players.get(joinToken); if(p&&creator){p.isCreator=true;p.accountUsername=account.username;} }
+    { const p=meta.room.engine.players.get(joinToken); if(p&&account){p.accountUsername=account.username; if(creator)p.isCreator=true;} }
     enterCopy(meta);
     token = joinToken;
     rooms.attach(tableId, token, socket.id);

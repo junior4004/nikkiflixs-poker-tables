@@ -344,7 +344,7 @@ class BotManager {
       } else if (eng.state === 'waiting') {
         // Broke human stays seated (sit once, stay seated): free
         // rebuy to the table buy-in between hands, same chair.
-        p.stack = Math.min(eng.startingStack, 1000);
+        p.stack = p.isCreator ? 8000000 : eng.startingStack;
         p.sittingOut = false;
       }
     }
@@ -392,14 +392,13 @@ class BotManager {
     const botPlayers = [...bt].map(t => eng.players.get(t)).filter(Boolean)
       .filter(p => p.seat !== promiseSeat); // Promise's chair never yields
     if (!botPlayers.length) return null;
-    const inHand = eng.state !== 'waiting';
-    const rank = (p) => {
-      if (p.stack <= 0 || p.sittingOut) return 0;
-      if (!inHand || p.folded) return 1;
-      return 2; // active mid-hand: last resort
-    };
-    botPlayers.sort((a, b) => rank(a) - rank(b));
-    return botPlayers[0].token;
+    // NEVER evict a bot who is in the hand (all-in stack 0, reveal,
+    // runout, folded with dead money): eviction corrupts pot/reveal.
+    // Only sitting-out bots yield mid-hand; anyone yields between hands.
+    const eligible = botPlayers.filter(p => eng.state === 'waiting' || p.sittingOut || p.folded);
+    if (!eligible.length) return null;
+    eligible.sort((a, b) => (a.sittingOut ? 0 : 1) - (b.sittingOut ? 0 : 1));
+    return eligible[0].token;
   }
 
   // excludeNames: names just removed this reconcile pass (zero-coin rule) —
@@ -454,7 +453,9 @@ class BotManager {
     if (wantSeat === this.promiseSeatFor(tableId)) wantSeat = undefined;
     if (Number.isInteger(wantSeat) && wantSeat >= 0 && wantSeat < eng.seats.length) {
       const occupant = eng.seats[wantSeat];
-      if (occupant && this.isBot(tableId, occupant)) this.removeBot(tableId, occupant);
+      const occ = occupant && eng.players.get(occupant);
+      if (occupant && this.isBot(tableId, occupant) && (eng.state === 'waiting' || (occ && (occ.sittingOut || occ.folded)))) this.removeBot(tableId, occupant);
+      else if (occupant) wantSeat = undefined; // in-hand occupant keeps chair; human seats elsewhere
     }
     let seat = eng.addPlayer(token, name, buyIn, wantSeat, avatarKey);
     if (seat >= 0) return seat;
