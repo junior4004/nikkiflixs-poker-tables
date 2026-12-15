@@ -187,6 +187,7 @@ function noteAttempt(key) {
   loginAttempts.set(key, list);
 }
 
+let oauthFetch = (...a) => fetch(...a); // OAuth test hook swaps this
 const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
 
 function registerAccountRoutes(app) {
@@ -494,10 +495,192 @@ function registerAccountRoutes(app) {
     res.json({ ok: true, coins: entry.coins, bankroll: u.wallet.bankroll, description: entry.description || '' });
   });
 
+
+  /* ---------- Google + Facebook sign-in (Jerry 2026-12-14) ----------
+     Live-ready, gated on server env only — secrets never in code/chat:
+       GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
+       FACEBOOK_APP_ID / FACEBOOK_APP_SECRET
+       OAUTH_REDIRECT_BASE (default https://nikkiflixs-poker-server.onrender.com)
+       SITE_ORIGIN (default https://nikkiflixs.com)
+     Redirect URIs to register with the providers, exact:
+       <OAUTH_REDIRECT_BASE>/api/oauth/google/callback
+       <OAUTH_REDIRECT_BASE>/api/oauth/facebook/callback
+     Flow: gate button -> /start (state stored hashed, 10 min, single use)
+     -> provider -> /callback exchanges code server-side, reads profile,
+     finds account by provider id, else links by matching email, else
+     creates account with a unique screen name (case-insensitive, suffix
+     added if taken) and an unusable random password hash. Session token
+     returns to the site in the URL fragment of /oauth-return.html
+     (fragments never reach a server log), which stores it and sends the
+     player back to where they started (invite -> Red Table 1).
+     Signed-in linking: POST /api/oauth/:provider/link-start (Bearer)
+     returns a start URL whose callback links that provider to the
+     signed-in account instead of creating a new one. */
+  const OAUTH_PROVIDERS = {
+    google: {
+      id: () => process.env.GOOGLE_CLIENT_ID || '',
+      secret: () => process.env.GOOGLE_CLIENT_SECRET || '',
+      authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+      tokenUrl: 'https://oauth2.googleapis.com/token',
+      scope: 'openid email profile'
+    },
+    facebook: {
+      id: () => process.env.FACEBOOK_APP_ID || '',
+      secret: () => process.env.FACEBOOK_APP_SECRET || '',
+      authUrl: 'https://www.facebook.com/v21.0/dialog/oauth',
+      tokenUrl: 'https://graph.facebook.com/v21.0/oauth/access_token',
+      scope: 'public_profile,email'
+    }
+  };
+  function oauthConfigured(name) { const c = OAUTH_PROVIDERS[name]; return !!(c && c.id() && c.secret()); }
+  function oauthRedirectBase() { return (process.env.OAUTH_REDIRECT_BASE || 'https://nikkiflixs-poker-server.onrender.com').replace(/\/$/, ''); }
+  function siteOrigin() { return (process.env.SITE_ORIGIN || 'https://nikkiflixs.com').replace(/\/$/, ''); }
+  function oauthRedirectUri(name) { return oauthRedirectBase() + '/api/oauth/' + name + '/callback'; }
+  function safeReturnPath(v) {
+    const s = String(v || '/');
+    return (s.startsWith('/') && !s.startsWith('//') && !s.includes('\\')) ? s.slice(0, 300) : '/';
+  }
+  function oauthStates() { if (!store.oauthStates || typeof store.oauthStates !== 'object') store.oauthStates = {}; return store.oauthStates; }
+  function newOauthState(provider, returnPath, linkUsername) {
+    const states = oauthStates();
+    const now = Date.now();
+    for (const k of Object.keys(states)) if (states[k].expires < now) delete states[k];
+    const state = crypto.randomBytes(24).toString('hex');
+    states[tokenKey(state)] = { provider, returnPath: safeReturnPath(returnPath), linkUsername: linkUsername || null, expires: now + 10 * 60 * 1000 };
+    saveStore();
+    return state;
+  }
+  function takeOauthState(state, provider) {
+    const states = oauthStates();
+    const rec = states[tokenKey(String(state || ''))];
+    if (!rec) return null;
+    delete states[tokenKey(String(state || ''))];
+    saveStore();
+    if (rec.expires < Date.now() || rec.provider !== provider) return null;
+    return rec;
+  }
+  function oauthStartUrl(provider, returnPath, linkUsername) {
+    const c = OAUTH_PROVIDERS[provider];
+    const q = new URLSearchParams({
+      client_id: c.id(), redirect_uri: oauthRedirectUri(provider),
+      response_type: 'code', scope: c.scope,
+      state: newOauthState(provider, returnPath, linkUsername)
+    });
+    if (provider === 'google') { q.set('access_type', 'online'); q.set('prompt', 'select_account'); }
+    return c.authUrl + '?' + q.toString();
+  }
+  function uniqueScreenName(base) {
+    let stem = String(base || 'Player').replace(/[^a-zA-Z0-9_]/g, '').slice(0, 16);
+    if (stem.length < 3) stem = (stem + 'Player').slice(0, 16);
+    if (stem.toLowerCase() === CREATOR_USERNAME) stem = stem + 'Fan';
+    if (!findUser(stem)) return stem;
+    for (let i = 2; i < 10000; i++) {
+      const cand = (stem.slice(0, 20 - String(i).length) + i);
+      if (!findUser(cand)) return cand;
+    }
+    return stem.slice(0, 12) + crypto.randomBytes(3).toString('hex');
+  }
+  async function oauthProfile(provider, code) {
+    const c = OAUTH_PROVIDERS[provider];
+    const body = new URLSearchParams({
+      code: String(code || ''), client_id: c.id(), client_secret: c.secret(),
+      redirect_uri: oauthRedirectUri(provider), grant_type: 'authorization_code'
+    });
+    const tr = await oauthFetch(c.tokenUrl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString() });
+    const tj = await tr.json().catch(() => ({}));
+    if (!tr.ok || !tj.access_token) throw new Error('token exchange failed');
+    let profile;
+    if (provider === 'google') {
+      const r = await oauthFetch('https://openidconnect.googleapis.com/v1/userinfo', { headers: { Authorization: 'Bearer ' + tj.access_token } });
+      profile = await r.json().catch(() => ({}));
+      if (!r.ok || !profile.sub) throw new Error('profile failed');
+      return { providerId: String(profile.sub), email: String(profile.email || '').toLowerCase(), name: String(profile.name || ''), emailVerified: profile.email_verified === true };
+    }
+    const r = await oauthFetch('https://graph.facebook.com/v21.0/me?fields=id,name,email,picture.type(large)&access_token=' + encodeURIComponent(tj.access_token));
+    profile = await r.json().catch(() => ({}));
+    if (!r.ok || !profile.id) throw new Error('profile failed');
+    return { providerId: String(profile.id), email: String(profile.email || '').toLowerCase(), name: String(profile.name || ''), emailVerified: !!profile.email };
+  }
+  function findByOauth(provider, providerId) {
+    return store.users.find(u => u.oauth && u.oauth[provider] && String(u.oauth[provider].id) === String(providerId)) || null;
+  }
+  function findByEmail(email) {
+    if (!email) return null;
+    return store.users.find(u => String(u.email || '').toLowerCase() === email) || null;
+  }
+
+  app.get('/api/oauth/status', (req, res) => {
+    res.json({ google: oauthConfigured('google'), facebook: oauthConfigured('facebook') });
+  });
+
+  app.get('/api/oauth/:provider/start', async (req, res) => {
+    const provider = String(req.params.provider || '');
+    if (!OAUTH_PROVIDERS[provider]) return res.status(404).json({ error: 'Unknown sign-in provider.' });
+    if (!oauthConfigured(provider)) return res.status(503).json({ error: provider + ' sign-in is not set up yet.' });
+    try { await ensureReady(); } catch (e) { return res.status(503).json({ error: 'Accounts are waking up — try again in a few seconds.' }); }
+    res.redirect(oauthStartUrl(provider, req.query.return, null));
+  });
+
+  app.post('/api/oauth/:provider/link-start', async (req, res) => {
+    const provider = String(req.params.provider || '');
+    if (!OAUTH_PROVIDERS[provider]) return res.status(404).json({ error: 'Unknown sign-in provider.' });
+    if (!oauthConfigured(provider)) return res.status(503).json({ error: provider + ' sign-in is not set up yet.' });
+    try { await ensureReady(); } catch (e) { return res.status(503).json({ error: 'Accounts are waking up — try again in a few seconds.' }); }
+    const u = userForToken(bearer(req));
+    if (!u) return res.status(401).json({ error: 'Not signed in.' });
+    res.json({ url: oauthStartUrl(provider, (req.body || {}).return, u.username) });
+  });
+
+  app.get('/api/oauth/:provider/callback', async (req, res) => {
+    const provider = String(req.params.provider || '');
+    const fail = (msg) => res.redirect(siteOrigin() + '/oauth-return.html#error=' + encodeURIComponent(msg));
+    if (!OAUTH_PROVIDERS[provider] || !oauthConfigured(provider)) return fail('That sign-in is not set up yet.');
+    try { await ensureReady(); } catch (e) { return fail('Accounts are waking up — try again in a few seconds.'); }
+    if (req.query.error) return fail('Sign-in was cancelled.');
+    const rec = takeOauthState(req.query.state, provider);
+    if (!rec) return fail('That sign-in link expired — tap the button again.');
+    let profile;
+    try { profile = await oauthProfile(provider, req.query.code); }
+    catch (e) { return fail('Sign-in did not finish — tap the button and try again.'); }
+    let u = findByOauth(provider, profile.providerId);
+    let isNew = false;
+    if (rec.linkUsername) {
+      const target = findUser(rec.linkUsername);
+      if (!target) return fail('That account is gone — sign in again.');
+      if (u && u !== target) return fail('That ' + provider + ' account is already linked to a different screen name.');
+      u = target;
+    }
+    if (!u && profile.email && profile.emailVerified) u = findByEmail(profile.email);
+    if (!u) {
+      const base = profile.name || (profile.email ? profile.email.split('@')[0] : 'Player');
+      const username = uniqueScreenName(base);
+      u = {
+        username, nameLower: username.toLowerCase(),
+        passHash: 'oauth:no-password-' + crypto.randomBytes(16).toString('hex'),
+        role: 'player', createdAt: new Date().toISOString(),
+        email: profile.email || null,
+        wallet: { bankroll: 0, popsTaunt: 0, popsMad: 0, diceSets: [], gifts: {} }
+      };
+      store.users.push(u);
+      isNew = true;
+    }
+    if (!u.oauth || typeof u.oauth !== 'object') u.oauth = {};
+    u.oauth[provider] = { id: profile.providerId, linkedAt: new Date().toISOString() };
+    if (!u.email && profile.email) u.email = profile.email;
+    const token = issueSession(u);
+    saveStore();
+    const frag = new URLSearchParams({
+      token, username: u.username, role: u.role,
+      avatar: u.avatar || '', bankroll: String(ensureWallet(u).bankroll),
+      isNew: isNew ? '1' : '0', return: rec.returnPath
+    });
+    res.redirect(siteOrigin() + '/oauth-return.html#' + frag.toString());
+  });
+
   app.get('/api/accounts/health', async (req, res) => {
     try { await ensureReady(); } catch (e) { /* report not-ready below */ }
     res.json({ ok: true, users: store.users.length, creatorUsername: CREATOR_USERNAME, storage: USE_PG ? 'postgres' : 'file', dbReady });
   });
 }
 
-module.exports = { registerAccountRoutes, _store: () => store, userForToken, findUser, saveStore, ensureReady, CREATOR_USERNAME, CREATOR_AMOUNT, normalizeCreatorAccount };
+module.exports = { registerAccountRoutes, _setOauthFetch: (fn) => { oauthFetch = fn; }, _store: () => store, userForToken, findUser, saveStore, ensureReady, CREATOR_USERNAME, CREATOR_AMOUNT, normalizeCreatorAccount };
