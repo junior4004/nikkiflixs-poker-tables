@@ -442,7 +442,7 @@ class PokerEngine {
     }
     this.reveal = {
       order, idx: 0, decisions: {}, winners, scored, pots, returned,
-      deadline: Date.now() + 5000, startedAt: Date.now(),
+      deadline: Date.now() + 7000, startedAt: Date.now(),
     };
     this.emit('revealStart', {
       hand: this.handNumber,
@@ -487,7 +487,7 @@ class PokerEngine {
     const p = this.players.get(token);
     this.emit(choice === 'show' ? 'revealShown' : 'revealMucked', { seat: p ? p.seat : -1 });
     r.idx++;
-    r.deadline = Date.now() + 5000;
+    r.deadline = Date.now() + (r.idx <= 1 ? 7000 : 4500);
     this.advanceReveal();
     return { ok: true };
   }
@@ -498,7 +498,7 @@ class PokerEngine {
     if (!r) return;
     while (r.idx < r.order.length && (r.order[r.idx] in r.decisions)) r.idx++;
     if (r.idx >= r.order.length) this.finalizeReveal();
-    else r.deadline = Date.now() + 5000;
+    else r.deadline = Date.now() + (r.idx <= 1 ? 7000 : 4500);
   }
 
   // 5s hidden timer expired: current shower auto-shows; an uncontested

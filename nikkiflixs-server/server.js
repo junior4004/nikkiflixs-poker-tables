@@ -663,6 +663,32 @@ io.on('connection', (socket) => {
     if (!kinds.includes(msg.kind)) return;
     io.to(tableId).emit('emotion', { seat: me.seat, kind: msg.kind });
   });
+  // ---- Throwables: relay + bots fire back (Jerry Dec14 21:52) ----
+  socket.on('throwable', (msg = {}) => {
+    if (!tableId || !token) return;
+    const room = rooms.getTable(tableId);
+    const me = room && room.engine.players.get(token);
+    if (!me) return;
+    const toSeat = msg.toSeat;
+    if (!Number.isInteger(toSeat) || toSeat < 0 || toSeat >= room.engine.seats.length) return;
+    if (toSeat === me.seat) return;
+    io.to(tableId).emit('throwable', { fromSeat: me.seat, toSeat });
+    const targetToken = room.engine.seats[toSeat];
+    if (!targetToken || !bots.isBot(tableId, targetToken)) return;
+    const tid = tableId, fromSeat = toSeat, heroSeat = me.seat;
+    setTimeout(() => {
+      const r2 = rooms.getTable(tid);
+      if (!r2 || r2.engine.seats[fromSeat] !== targetToken) return;
+      // Promise natural variation: sometimes laughs instead of firing back.
+      if (fromSeat === 5 && Math.random() < 0.5) {
+        io.to(tid).emit('emotion', { seat: fromSeat, kind: 'laugh' });
+        return;
+      }
+      const items = ['tomato','grenade','mgun','pistol','sgun','pie'];
+      io.to(tid).emit('throwable', { fromSeat, toSeat: heroSeat,
+        item: items[Math.floor(Math.random()*items.length)], retaliation: true });
+    }, 1300 + Math.random() * 900);
+  });
   // ---- Table voice relay (WebRTC signaling) ----
   // Session-authenticated by construction: the sender's identity comes
   // from THIS socket's join/resume (the tableId/token closure), never
