@@ -43,6 +43,7 @@ function loadStoreFile() {
 
 let store = USE_PG ? { users: [], sessions: {} } : loadStoreFile();
 if (!Array.isArray(store.codes)) store.codes = []; // gift codes (admin tool)
+if (!Array.isArray(store.audit)) store.audit = []; // admin audit log (add-coins / codes)
 
 function ensureWallet(u){ if(!u.wallet||typeof u.wallet.bankroll!=='number') u.wallet={bankroll:0,popsTaunt:0,popsMad:0,diceSets:[],gifts:{}}; return u.wallet; }
 function normalizeCreatorAccount(){
@@ -88,6 +89,7 @@ function ensureReady() {
       if (r.rows.length && r.rows[0].v && Array.isArray(r.rows[0].v.users) && r.rows[0].v.sessions) {
         store = r.rows[0].v;
         if (!Array.isArray(store.codes)) store.codes = [];
+        if (!Array.isArray(store.audit)) store.audit = [];
       }
       dbReady = true;
       normalizeCreatorAccount();
@@ -215,6 +217,11 @@ function registerAccountRoutes(app) {
         return res.status(409).json({ error: 'That username is taken.' });
       }
       const passHash = await hashPassword(password);
+      // Screen names are unique (case-insensitive): re-check after the
+      // async hash so two simultaneous signups cannot both take one name.
+      if (findUser(username)) {
+        return res.status(409).json({ error: 'That username is taken.' });
+      }
       const u = {
         username: String(username),
         nameLower: String(username).toLowerCase(),
@@ -331,64 +338,112 @@ function registerAccountRoutes(app) {
     res.json({ ok: true });
   });
 
-  /* ---------- server gift codes (admin tool, queue item 6) ----------
-     Honest codes: issued and redeemed on the server, never in client code.
-     - Only role 'creator' (server-side, from the session token) can issue.
-     - A code carries the EXACT coin amount the creator picks at issue time.
-     - One account cannot redeem the same code twice; a global maxRedemptions
-       cap and an optional expiry are enforced here, not on the device.
-     - These are a SEPARATE system from the legacy NF codes (client-side
-       checksum codes in the poker tables / coin store). Those are untouched
-       by these endpoints and keep their own per-device behavior. */
+  /* ---------- creator ADMIN: add coins + tied gift codes ----------
+     Jerry admin design (Dec 14), server-enforced, never in client code:
+     - Only role 'creator' (from the Bearer session) can add coins or
+       issue codes. Players get 403, signed-out gets 401.
+     - ADD COINS: POST /api/admin/add-coins {username, coins} credits the
+       account with that EXACT screen name instantly (whole-name match;
+       screen names are unique case-insensitively at signup, so the match
+       is unambiguous — the canonical name is returned for confirmation).
+       No partial/fuzzy match: an unknown name is a 404, nothing credited.
+     - GENERATE CODE: POST /api/admin/codes {coins, username, description}
+       makes a SINGLE-USE code with NO EXPIRY (good until used), tied to
+       that exact screen name, with Jerry's description of what it grants.
+       The tied account need not exist yet (cash deal first, signup after);
+       only that screen name can redeem it, at signup/login via Enter Code
+       (POST /api/redeem-code with their session). Anyone else: 403, and
+       the tied name is not revealed to them.
+     - Codes are stored HASHED (SHA-256) with only the last 4 kept for
+       audit identification; the plain code is returned once at issue and
+       never stored or logged. Legacy plain-text codes issued before this
+       change still redeem under their original terms.
+     - Every admin action is audit-logged in store.audit (capped). */
   function codesList() {
     if (!Array.isArray(store.codes)) store.codes = [];
     return store.codes;
   }
+  function auditLog(action, by, target, coins, extra) {
+    if (!Array.isArray(store.audit)) store.audit = [];
+    store.audit.push({ at: new Date().toISOString(), action, by, target: target || null, coins: coins || 0, ...(extra || {}) });
+    if (store.audit.length > 1000) store.audit = store.audit.slice(-1000);
+  }
+  function requireCreator(req, res) {
+    const u = userForToken(bearer(req));
+    if (!u) { res.status(401).json({ error: 'Not signed in.' }); return null; }
+    if (u.role !== 'creator') { res.status(403).json({ error: 'Creator only.' }); return null; }
+    return u;
+  }
+  function validCoins(v) {
+    const coins = Math.floor(Number(v));
+    return (Number.isFinite(coins) && coins >= 1 && coins <= 100000000) ? coins : null;
+  }
   const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  function codeHashOf(code) { return crypto.createHash('sha256').update(String(code)).digest('hex'); }
   function newGiftCode() {
     for (let tries = 0; tries < 20; tries++) {
       let rand = '';
       for (let i = 0; i < 8; i++) rand += CODE_CHARS[crypto.randomInt(CODE_CHARS.length)];
       const code = 'NFG-' + rand;
-      if (!codesList().some((c) => c.code === code)) return code;
+      const h = codeHashOf(code);
+      if (!codesList().some((c) => c.codeHash === h || c.code === code)) return code;
     }
     return 'NFG-' + crypto.randomBytes(6).toString('hex').toUpperCase();
   }
 
+  app.post('/api/admin/add-coins', async (req, res) => {
+    try { await ensureReady(); } catch (e) { return res.status(503).json({ error: 'Accounts are waking up — try again in a few seconds.' }); }
+    const admin = requireCreator(req, res);
+    if (!admin) return;
+    const body = req.body || {};
+    const coins = validCoins(body.coins);
+    if (coins === null) return res.status(400).json({ error: 'Coins must be a whole number from 1 to 100,000,000.' });
+    const target = findUser(String(body.username || '').trim());
+    if (!target) return res.status(404).json({ error: 'No account with that exact screen name — check the spelling. Nothing added.' });
+    ensureWallet(target).bankroll += coins;
+    auditLog('add-coins', admin.username, target.username, coins);
+    saveStore();
+    res.json({ ok: true, username: target.username, coins, bankroll: target.wallet.bankroll });
+  });
+
   app.post('/api/admin/codes', async (req, res) => {
     try { await ensureReady(); } catch (e) { return res.status(503).json({ error: 'Accounts are waking up — try again in a few seconds.' }); }
-    const u = userForToken(bearer(req));
-    if (!u) return res.status(401).json({ error: 'Not signed in.' });
-    if (u.role !== 'creator') return res.status(403).json({ error: 'Creator only.' });
+    const admin = requireCreator(req, res);
+    if (!admin) return;
     const body = req.body || {};
-    const coins = Math.floor(Number(body.coins));
-    if (!Number.isFinite(coins) || coins < 1 || coins > 100000000) {
-      return res.status(400).json({ error: 'Coins must be a whole number from 1 to 100,000,000.' });
+    const coins = validCoins(body.coins);
+    if (coins === null) return res.status(400).json({ error: 'Coins must be a whole number from 1 to 100,000,000.' });
+    // Tied screen name: required, must be a valid screen-name shape.
+    // The account may not exist yet — the code waits for that name.
+    const tiedName = String(body.username || body.screenName || body.tiedUsername || '').trim();
+    if (!USERNAME_RE.test(tiedName)) {
+      return res.status(400).json({ error: 'Type the exact screen name this code is for (3-20 letters, numbers or underscores).' });
     }
-    let maxRedemptions = body.maxRedemptions === undefined ? 1 : Math.floor(Number(body.maxRedemptions));
-    if (!Number.isFinite(maxRedemptions) || maxRedemptions < 1 || maxRedemptions > 1000) {
-      return res.status(400).json({ error: 'Uses must be a whole number from 1 to 1000.' });
-    }
-    let expiresAt = null;
-    if (body.expiresAt) {
-      const d = new Date(body.expiresAt);
-      if (isNaN(d.getTime())) return res.status(400).json({ error: 'Expiry must be a valid date.' });
-      expiresAt = d.toISOString();
-    }
-    const entry = { code: newGiftCode(), coins, createdBy: u.username, createdAt: new Date().toISOString(), expiresAt, maxRedemptions, redeemedBy: [] };
+    const description = String(body.description || '').trim().slice(0, 200);
+    // Single-use, no expiry until used — fixed by design, not per-request.
+    const code = newGiftCode();
+    const entry = {
+      codeHash: codeHashOf(code), codeLast4: code.slice(-4), coins,
+      tiedUsername: tiedName, tiedNameLower: tiedName.toLowerCase(), description,
+      createdBy: admin.username, createdAt: new Date().toISOString(),
+      expiresAt: null, maxRedemptions: 1, redeemedBy: [], redeemedAt: null
+    };
     codesList().push(entry);
+    auditLog('code-create', admin.username, tiedName, coins, { description, codeLast4: entry.codeLast4 });
     saveStore();
-    res.status(201).json({ code: entry.code, coins: entry.coins, maxRedemptions: entry.maxRedemptions, expiresAt: entry.expiresAt, createdAt: entry.createdAt });
+    res.status(201).json({ code, coins, username: tiedName, description, maxRedemptions: 1, expiresAt: null, createdAt: entry.createdAt });
   });
 
   app.get('/api/admin/codes', async (req, res) => {
     try { await ensureReady(); } catch (e) { return res.status(503).json({ error: 'Accounts are waking up — try again in a few seconds.' }); }
-    const u = userForToken(bearer(req));
-    if (!u) return res.status(401).json({ error: 'Not signed in.' });
-    if (u.role !== 'creator') return res.status(403).json({ error: 'Creator only.' });
-    const mine = codesList().filter((c) => c.createdBy === u.username).slice().reverse().map((c) => ({
-      code: c.code, coins: c.coins, maxRedemptions: c.maxRedemptions,
-      redeemed: c.redeemedBy.length, redeemedBy: c.redeemedBy,
+    const admin = requireCreator(req, res);
+    if (!admin) return;
+    // Audit view only: plain codes are never stored, so none are returned.
+    const mine = codesList().filter((c) => c.createdBy === admin.username).slice().reverse().map((c) => ({
+      codeLast4: c.codeLast4 || (c.code ? c.code.slice(-4) : null), coins: c.coins,
+      tiedUsername: c.tiedUsername || null, description: c.description || '',
+      maxRedemptions: c.maxRedemptions,
+      redeemed: c.redeemedBy.length, redeemedBy: c.redeemedBy, redeemedAt: c.redeemedAt || null,
       expiresAt: c.expiresAt, createdAt: c.createdAt,
       status: (c.expiresAt && Date.now() > new Date(c.expiresAt).getTime()) ? 'expired' : (c.redeemedBy.length >= c.maxRedemptions ? 'used up' : 'active')
     }));
@@ -400,8 +455,12 @@ function registerAccountRoutes(app) {
     const u = userForToken(bearer(req));
     if (!u) return res.status(401).json({ error: 'Sign in first — server codes go to your account wallet.' });
     const raw = String((req.body || {}).code || '').trim().toUpperCase();
-    const entry = codesList().find((c) => c.code === raw);
+    const h = codeHashOf(raw);
+    const entry = codesList().find((c) => (c.codeHash && c.codeHash === h) || (c.code && c.code === raw));
     if (!entry) return res.status(404).json({ error: 'That code does not check out — type it exactly as given.' });
+    if (entry.tiedNameLower && entry.tiedNameLower !== u.nameLower) {
+      return res.status(403).json({ error: 'This code was made for a different screen name.' });
+    }
     if (entry.expiresAt && Date.now() > new Date(entry.expiresAt).getTime()) {
       return res.status(410).json({ error: 'That code has expired.' });
     }
@@ -412,10 +471,12 @@ function registerAccountRoutes(app) {
       return res.status(409).json({ error: 'That code has already been fully redeemed.' });
     }
     entry.redeemedBy.push(u.username);
-    if (!u.wallet || typeof u.wallet.bankroll !== 'number') u.wallet = { bankroll: 0, popsTaunt: 0, popsMad: 0, diceSets: [], gifts: {} };
-    u.wallet.bankroll += entry.coins;
+    entry.redeemedAt = new Date().toISOString();
+    ensureWallet(u).bankroll += entry.coins;
+    auditLog('code-redeem', u.username, entry.tiedUsername || u.username, entry.coins,
+      { description: entry.description || '', codeLast4: entry.codeLast4 || raw.slice(-4) });
     saveStore();
-    res.json({ ok: true, coins: entry.coins, bankroll: u.wallet.bankroll });
+    res.json({ ok: true, coins: entry.coins, bankroll: u.wallet.bankroll, description: entry.description || '' });
   });
 
   app.get('/api/accounts/health', async (req, res) => {
