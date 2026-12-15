@@ -349,7 +349,12 @@ class PokerEngine {
     } else if (this.state === 'river') {
       return this.showdown();
     }
-    this.lastAggressor = null;
+    // Aggressor resets only when a real betting round opens. On an
+    // all-in runout (canBet <= 1) nobody can bet the new street, so
+    // the all-in bettor/raiser stays the aggressor and must show
+    // first at showdown — clearing it here made callers show/muck
+    // before the hero and buried the winner last.
+    if (canBet.length >= 2) this.lastAggressor = null;
     this.emit('street', { street: this.state, board: this.board.map(cardToString) });
 
     if (canBet.length <= 1) {
@@ -383,15 +388,26 @@ class PokerEngine {
     const contributors = [...this.players.values()].filter(p => !p.sittingOut && p.betHand > 0);
     const levels = [...new Set(contributors.map(p => p.betHand))].sort((a, b) => a - b);
     const pots = [];
+    const returned = []; // uncalled excess: own money back, NEVER a win
     let prev = 0;
     for (const lvl of levels) {
       const contrib = lvl - prev;
       if (contrib <= 0) continue;
       const atLevel = contributors.filter(p => p.betHand >= lvl);
-      pots.push({
-        amount: contrib * atLevel.length,
-        eligible: atLevel.filter(p => !p.folded).map(p => p.token),
-      });
+      if (atLevel.length === 1) {
+        // Sole contributor at this level (e.g. creator 8,000,000
+        // all-in called by 1,000 stacks): nobody matched this slice,
+        // so it is returned, not won. Listing it in winners painted
+        // a fake split / side pot and "money back" for everybody.
+        const q = atLevel[0];
+        returned.push({ token: q.token, seat: q.seat, name: q.name, amount: contrib });
+      } else {
+        pots.push({
+          amount: contrib * atLevel.length,
+          eligible: atLevel.filter(p => !p.folded).map(p => p.token),
+          contributors: atLevel.map(p => p.token),
+        });
+      }
       prev = lvl;
     }
     const winners = [];
@@ -412,7 +428,8 @@ class PokerEngine {
         const p = this.players.get(w.token);
         const ex = winners.find(x => x.token === w.token);
         if (ex) ex.amount += amt; // side pots merge into one win per player
-        else winners.push({ token: w.token, seat: p.seat, name: p.name, amount: amt, hand: w.result.name });
+        else winners.push({ token: w.token, seat: p.seat, name: p.name, amount: amt,
+          hand: w.result.name, hole: p.hole.map(cardToString) });
       }
     }
     // Reveal order: last aggressor first, then clockwise seat order.
@@ -424,13 +441,24 @@ class PokerEngine {
       order = [...seatOrder.slice(i), ...seatOrder.slice(0, i)];
     }
     this.reveal = {
-      order, idx: 0, decisions: {}, winners, scored,
+      order, idx: 0, decisions: {}, winners, scored, pots, returned,
       deadline: Date.now() + 5000, startedAt: Date.now(),
     };
     this.emit('revealStart', {
       hand: this.handNumber,
       order: order.map(t => this.players.get(t).seat),
     });
+    // Bettor / last raiser AUTO-SHOWS first: callers paid to see that
+    // hand, so there is no tap and no 5s wait. Then clockwise, each
+    // later player may MUCK unseen or auto-show on the timer.
+    if (order.length) {
+      const first = order[0];
+      this.reveal.decisions[first] = 'show';
+      this.reveal.idx = 1;
+      const fp = this.players.get(first);
+      this.emit('revealShown', { seat: fp ? fp.seat : -1 });
+      this.advanceReveal();
+    }
     return { ok: true, reveal: true };
   }
 
@@ -488,9 +516,44 @@ class PokerEngine {
   finalizeReveal() {
     const r = this.reveal;
     if (!r) return;
-    for (const w of r.winners) {
+    // Final payout from SHOWN hands only: a mucked hand surrenders
+    // and cannot win (pre-reveal r.winners is only the bots' guide).
+    // Best shown hand wins each pot; split only on an exact tie.
+    const shown = r.scored.filter(x => r.decisions[x.token] === 'show');
+    const winners = [];
+    for (const pot of (r.pots || [])) {
+      let contenders = shown.filter(x => pot.eligible.includes(x.token));
+      if (!contenders.length) {
+        contenders = shown.filter(x => (pot.contributors || []).includes(x.token));
+      }
+      if (!contenders.length) contenders = shown;
+      if (!contenders.length) continue;
+      const bestScore = Math.max(...contenders.map(c => c.result.score));
+      const potWinners = contenders.filter(c => c.result.score === bestScore);
+      const share = Math.floor(pot.amount / potWinners.length);
+      let remainder = pot.amount - share * potWinners.length;
+      const order = this.orderedTokens(this.dealerIndex);
+      const sorted = [...potWinners].sort(
+        (a, b) => order.indexOf(a.token) - order.indexOf(b.token));
+      for (const w of sorted) {
+        let amt = share;
+        if (remainder > 0) { amt++; remainder--; }
+        const p = this.players.get(w.token);
+        if (!p) continue;
+        const ex = winners.find(x => x.token === w.token);
+        if (ex) ex.amount += amt;
+        else winners.push({ token: w.token, seat: p.seat, name: p.name, amount: amt,
+          hand: w.result.name, hole: p.hole.map(cardToString) });
+      }
+    }
+    r.winners = winners;
+    for (const w of winners) {
       const p = this.players.get(w.token);
       if (p) p.stack += w.amount;
+    }
+    for (const ret of (r.returned || [])) {
+      const p = this.players.get(ret.token);
+      if (p) p.stack += ret.amount; // uncalled excess back, not a win
     }
     this.potTotal = 0;
     for (const p of this.players.values()) if (p.stack <= 0) p.sittingOut = true;
@@ -498,6 +561,7 @@ class PokerEngine {
       hand: this.handNumber,
       board: this.board.map(cardToString),
       winners: r.winners,
+      returned: (r.returned || []).map(x => ({ seat: x.seat, name: x.name, amount: x.amount })),
       showdown: r.order.map(t => {
         const p = this.players.get(t);
         const s = r.scored.find(x => x.token === t);
@@ -594,18 +658,36 @@ class PokerEngine {
       legal: me ? this.legalActions(forToken) : [],
       minRaiseTo: me && this.actingToken === forToken ? this.minRaiseTo(forToken) : null,
       maxRaiseTo: me && this.actingToken === forToken ? this.maxRaiseTo(forToken) : null,
-      lastResult: this.lastResult,
+      // During reveal the previous hand's result must not paint as
+      // this hand's (fake split / no winner). Shown holes ride in
+      // reveal.shown; final winners land in lastResult at finalize.
+      lastResult: this.reveal ? null : this.lastResult,
       runout: !!this.runout,
       reveal: this.reveal ? {
         order: this.reveal.order.map(t => { const q = this.players.get(t); return q ? q.seat : -1; }),
+        idx: this.reveal.idx,
         currentSeat: (() => { const q = this.players.get(this.reveal.order[this.reveal.idx]); return q ? q.seat : -1; })(),
         mustShow: this.reveal.idx === 0,
+        deadline: this.reveal.deadline,
         decisions: Object.fromEntries(Object.entries(this.reveal.decisions)
           .map(([t, c]) => { const q = this.players.get(t); return [q ? q.seat : -1, c]; })),
+        // ONLY shown holes ever leave the server. Mucked/folded: never.
+        shown: this.reveal.order
+          .filter(t => this.reveal.decisions[t] === 'show' && this.players.has(t))
+          .map(t => {
+            const q = this.players.get(t);
+            const sc = this.reveal.scored.find(x => x.token === t);
+            return { seat: q.seat, name: q.name, hole: q.hole.map(cardToString),
+              handName: sc ? sc.result.name : '' };
+          }),
+        muckedSeats: this.reveal.order
+          .filter(t => this.reveal.decisions[t] === 'muck')
+          .map(t => { const q = this.players.get(t); return q ? q.seat : -1; }),
         uncontested: false,
       } : (this.pendingShow ? {
-        order: [this.pendingShow.seat], currentSeat: this.pendingShow.seat,
-        mustShow: false, decisions: {}, uncontested: true,
+        order: [this.pendingShow.seat], idx: 0, currentSeat: this.pendingShow.seat,
+        mustShow: false, deadline: this.pendingShow.deadline,
+        decisions: {}, shown: [], muckedSeats: [], uncontested: true,
       } : null),
       // authoritative seat for the requester (-1 = not seated). Clients
       // MUST trust this over their local mySeat to self-heal desync.
