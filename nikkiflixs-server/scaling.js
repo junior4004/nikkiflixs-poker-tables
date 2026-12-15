@@ -279,7 +279,7 @@ class TableScaler {
       if (existing) {
         if (this.isJoinable(existing)) return { meta: existing, parsed };
         // full: fall through to sibling/spawn routing below
-      } else if (parsed.seq === this.nextSeq.get(family.id)) {
+      } else if (parsed.seq <= this.maxCopiesPerFamily /* explicit copy: materialise even after idle retirement (nextSeq never rewinds; retired -002 was dead forever) */) {
         const m = this.materialize(family, parsed.seq);
         return m.error ? { error: m.error, parsed } : { meta: m, parsed };
       } else {
@@ -301,7 +301,7 @@ class TableScaler {
     if (parsed.kind === 'copy') {
       const existing = this.copies.get(parsed.copyId);
       if (existing) return { meta: existing, parsed };
-      if (parsed.seq === this.nextSeq.get(family.id)) {
+      if (parsed.seq <= this.maxCopiesPerFamily /* explicit copy: materialise even after idle retirement (nextSeq never rewinds; retired -002 was dead forever) */) {
         const m = this.materialize(family, parsed.seq);
         return m.error ? { error: m.error, parsed } : { meta: m, parsed };
       }

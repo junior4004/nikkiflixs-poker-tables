@@ -605,7 +605,10 @@ io.on('connection', (socket) => {
     }
     if (p.stack > 0 && !p.isCreator) return;
     if (p.isCreator) { if(p.stack>=CREATOR_AMOUNT) return; p.stack=CREATOR_AMOUNT; }
-    else p.stack = Math.min(r.engine.startingStack, CLONE_BUY_IN);
+    // Tier rebuy: startingStack is the family botStack = tier buy-in
+    // (low 1000 / mid 5000 / high 20000). The old min(...,1000) cap
+    // rebought mid/high players at the low-tier amount.
+    else p.stack = r.engine.startingStack;
     p.sittingOut = r.engine.state !== 'waiting';
     syncTable(tableId);
   });
@@ -659,7 +662,7 @@ io.on('connection', (socket) => {
     const room = rooms.getTable(tableId);
     const me = room && room.engine.players.get(token);
     if (!me) return;
-    const kinds = ['laugh', 'angry', 'smile', 'sad', 'yawn', 'wow'];
+    const kinds = ['laugh', 'angry', 'smile', 'sad', 'yawn', 'wow', 'awe'];
     if (!kinds.includes(msg.kind)) return;
     io.to(tableId).emit('emotion', { seat: me.seat, kind: msg.kind });
   });
@@ -672,7 +675,9 @@ io.on('connection', (socket) => {
     const toSeat = msg.toSeat;
     if (!Number.isInteger(toSeat) || toSeat < 0 || toSeat >= room.engine.seats.length) return;
     if (toSeat === me.seat) return;
-    io.to(tableId).emit('throwable', { fromSeat: me.seat, toSeat });
+    const itemGlyph = (typeof msg.itemGlyph === 'string' && msg.itemGlyph.length <= 8
+      && !/[<>&]/.test(msg.itemGlyph)) ? msg.itemGlyph : undefined;
+    io.to(tableId).emit('throwable', { fromSeat: me.seat, toSeat, itemGlyph });
     const targetToken = room.engine.seats[toSeat];
     if (!targetToken || !bots.isBot(tableId, targetToken)) return;
     const tid = tableId, fromSeat = toSeat, heroSeat = me.seat;
@@ -688,6 +693,33 @@ io.on('connection', (socket) => {
       io.to(tid).emit('throwable', { fromSeat, toSeat: heroSeat,
         item: items[Math.floor(Math.random()*items.length)], retaliation: true });
     }, 1300 + Math.random() * 900);
+  });
+  // ---- Flag: rides by the seat, whole table sees it, leaves with them ----
+  socket.on('flag', (msg = {}) => {
+    if (!tableId || !token) return;
+    const room = rooms.getTable(tableId);
+    const me = room && room.engine.players.get(token);
+    if (!me) return;
+    const glyph = typeof msg.glyph === 'string' ? msg.glyph : '';
+    const cps = [...glyph].map(c => c.codePointAt(0));
+    const valid = glyph === '' || (cps.length === 2
+      && cps.every(cp => cp >= 0x1F1E6 && cp <= 0x1F1FF));
+    if (!valid) return;
+    me.flagGlyph = glyph;
+    broadcastState(tableId);
+  });
+  // ---- Gift: relay only, no retaliation (a gift is not a throw) ----
+  socket.on('gift', (msg = {}) => {
+    if (!tableId || !token) return;
+    const room = rooms.getTable(tableId);
+    const me = room && room.engine.players.get(token);
+    if (!me) return;
+    const toSeat = msg.toSeat;
+    if (!Number.isInteger(toSeat) || toSeat < 0 || toSeat >= room.engine.seats.length) return;
+    if (toSeat === me.seat) return;
+    const itemGlyph = (typeof msg.itemGlyph === 'string' && msg.itemGlyph.length <= 8
+      && !/[<>&]/.test(msg.itemGlyph)) ? msg.itemGlyph : undefined;
+    io.to(tableId).emit('gift', { fromSeat: me.seat, toSeat, itemGlyph });
   });
   // ---- Table voice relay (WebRTC signaling) ----
   // Session-authenticated by construction: the sender's identity comes

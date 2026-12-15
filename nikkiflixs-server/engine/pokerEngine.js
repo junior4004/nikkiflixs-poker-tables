@@ -64,6 +64,10 @@ class PokerEngine {
       betHand: 0,      // total bet this hand
       folded: false,
       allIn: false,
+      flagGlyph: '',
+      actedStreet: false,     // has acted on the current street
+      levelAtLastAction: 0,   // bet level after their last action
+      raiseSizeAtLastAction: 0,
       lastAction: null, // {action, amount} this street, for the nameplate
       // Mid-hand joiners sit out until the next deal (standard poker room
       // behavior) — a player with no cards must never reach a showdown.
@@ -140,6 +144,7 @@ class PokerEngine {
       p.pfr = false;
       p.folded = false;
       p.lastAction = null;
+      p.actedStreet = false; p.levelAtLastAction = 0; p.raiseSizeAtLastAction = 0;
       p.allIn = p.stack <= 0;
       p.sittingOut = p.stack <= 0;
     }
@@ -212,9 +217,17 @@ class PokerEngine {
     const acts = ['fold'];
     if (toCall === 0) acts.push('check');
     if (toCall > 0 && p.stack > 0) acts.push('call');
-    // can raise if they have more than the call amount
-    if (p.stack > toCall) acts.push('raise');
+    // Can raise with more than the call amount — unless betting was not
+    // reopened for them: a player who already acted this street may only
+    // call/fold an incomplete (short all-in) raise, until the total raise
+    // since their last action reaches a full raise size.
+    if (p.stack > toCall && this.canRaise(p)) acts.push('raise');
     return acts;
+  }
+
+  canRaise(p) {
+    if (!p.actedStreet) return true;
+    return (this.currentBet - p.levelAtLastAction) >= Math.max(1, p.raiseSizeAtLastAction);
   }
 
   minRaiseTo(token) {
@@ -241,6 +254,11 @@ class PokerEngine {
     if (!legal.includes(action)) return { ok: false, error: 'illegal-action' };
 
     const toCall = this.currentBet - p.betStreet;
+    const markActed = () => {
+      p.actedStreet = true;
+      p.levelAtLastAction = Math.max(this.currentBet, p.betStreet);
+      p.raiseSizeAtLastAction = Math.max(this.lastRaiseSize, this.bigBlind);
+    };
 
     if (action === 'fold') {
       p.folded = true;
@@ -267,23 +285,30 @@ class PokerEngine {
       const raiseSize = clamped - this.currentBet;
       p.stack -= add; p.betStreet = clamped; p.betHand += add; this.potTotal += add;
       if (p.stack === 0) p.allIn = true;
-      if (raiseSize >= this.lastRaiseSize || p.allIn) {
-        // full raise reopens action; short all-in does not
-        if (!p.allIn || raiseSize >= this.lastRaiseSize) {
-          this.lastRaiseSize = Math.max(raiseSize, this.lastRaiseSize);
-          this.currentBet = clamped;
-          // everyone else must act again
-          this.toAct = this.orderedTokens(p.seat).filter(t => {
-            const q = this.players.get(t);
-            return t !== token && q && !q.sittingOut && !q.folded && !q.allIn && q.stack >= 0;
-          });
-        }
+      if (clamped > this.currentBet) {
+        // ANY increase — full raise or short all-in — sets the amount
+        // everyone else must match or fold. (Old code left currentBet
+        // unchanged on a short all-in: callers could call the old amount
+        // and already-acted players never faced the extra at all.)
+        const fullRaise = raiseSize >= Math.max(this.lastRaiseSize, this.bigBlind);
+        if (fullRaise) this.lastRaiseSize = raiseSize;
+        // Short all-in: lastRaiseSize stands, so the next full raise is
+        // still currentBet + lastRaiseSize, and players who already
+        // acted get call/fold only (legalActions/canRaise) until the
+        // cumulative raise since their action reaches a full raise.
+        this.currentBet = clamped;
+        this.toAct = this.orderedTokens(p.seat).filter(t => {
+          const q = this.players.get(t);
+          return t !== token && q && !q.sittingOut && !q.folded && !q.allIn
+            && q.betStreet < this.currentBet;
+        });
       }
       p.lastAction = { action: p.allIn ? 'allin' : 'raise', amount: clamped };
       if (clamped > this.currentBet || raiseSize > 0) this.lastAggressor = token;
       this.emit('action', { token, action: 'raise', to: clamped });
     }
 
+    markActed();
     // remove from toAct
     this.toAct = this.toAct.filter(t => t !== token);
 
@@ -326,7 +351,10 @@ class PokerEngine {
 
   nextStreet() {
     // reset street bets + plate actions; aggressor resets each street
-    for (const p of this.players.values()) { p.betStreet = 0; p.lastAction = null; }
+    for (const p of this.players.values()) {
+      p.betStreet = 0; p.lastAction = null;
+      p.actedStreet = false; p.levelAtLastAction = 0; p.raiseSizeAtLastAction = 0;
+    }
     this.runout = false;
     // lastAggressor clears only when a NEW street is dealt (below),
     // never on river -> showdown, where it decides who shows first.
@@ -626,6 +654,7 @@ class PokerEngine {
         seat: i,
         name: pl.name,
         avatarKey: pl.avatarKey || '',
+        flagGlyph: pl.flagGlyph || '',
         stack: pl.stack,
         bet: pl.betStreet,
         folded: pl.folded,
